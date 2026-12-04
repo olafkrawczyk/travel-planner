@@ -119,6 +119,38 @@ function omit<T>(obj: Record<string, T>, key: string): Record<string, T> {
   return copy;
 }
 
+/** The two date-exception collections, always updated together. */
+export interface OpeningHoursExceptions {
+  closedDates: string[];
+  openingHours: Record<string, TimeWindow[]>;
+}
+
+/** "Remove exception": drop `date` from both collections in one update
+ *  (two separate setState calls from the same stale state used to clobber
+ *  each other, making this a no-op for closed dates). */
+export function removeDateException(ex: OpeningHoursExceptions, date: string): OpeningHoursExceptions {
+  return {
+    closedDates: ex.closedDates.filter((d) => d !== date),
+    openingHours: omit(ex.openingHours, date),
+  };
+}
+
+/** "Change to open hours": closed date → one default open window. */
+export function changeClosedDateToOpen(ex: OpeningHoursExceptions, date: string): OpeningHoursExceptions {
+  return {
+    closedDates: ex.closedDates.filter((d) => d !== date),
+    openingHours: { ...ex.openingHours, [date]: [{ ...DEFAULT_WINDOW }] },
+  };
+}
+
+/** "Mark closed instead": open-window exception → closed date. */
+export function markDateClosedInstead(ex: OpeningHoursExceptions, date: string): OpeningHoursExceptions {
+  return {
+    closedDates: ex.closedDates.includes(date) ? ex.closedDates : [...ex.closedDates, date],
+    openingHours: omit(ex.openingHours, date),
+  };
+}
+
 const TIMEZONE_NOTE_TEXT =
   "Sunrise/sunset-based or location-dependent rules aren't supported.";
 
@@ -238,15 +270,17 @@ function ExceptionsSection({
   closedDates,
   openingHours,
   days,
-  onClosedDatesChange,
-  onOpeningHoursChange,
+  onExceptionsChange,
 }: {
   closedDates: string[];
   openingHours: Record<string, TimeWindow[]>;
   days: { id: string; date: string }[];
-  onClosedDatesChange(next: string[]): void;
-  onOpeningHoursChange(next: Record<string, TimeWindow[]>): void;
+  onExceptionsChange(next: OpeningHoursExceptions): void;
 }) {
+  const ex: OpeningHoursExceptions = { closedDates, openingHours };
+  const onClosedDatesChange = (next: string[]) => onExceptionsChange({ closedDates: next, openingHours });
+  const onOpeningHoursChange = (next: Record<string, TimeWindow[]>) =>
+    onExceptionsChange({ closedDates, openingHours: next });
   const overridden = new Set<string>([...closedDates, ...Object.keys(openingHours)]);
   const dayIndexByDate = new Map(days.map((d, i) => [d.date, i]));
   const exceptionDays = days.filter((d) => overridden.has(d.date));
@@ -257,8 +291,7 @@ function ExceptionsSection({
     : (availableDays[0]?.date ?? "");
 
   function removeException(date: string) {
-    onClosedDatesChange(closedDates.filter((d) => d !== date));
-    onOpeningHoursChange(omit(openingHours, date));
+    onExceptionsChange(removeDateException(ex, date));
   }
 
   function dateLabel(date: string): string {
@@ -287,10 +320,7 @@ function ExceptionsSection({
                 <span className="badge badge-danger">Closed</span>
                 <button
                   type="button"
-                  onClick={() => {
-                    onClosedDatesChange(closedDates.filter((x) => x !== d.date));
-                    onOpeningHoursChange({ ...openingHours, [d.date]: [{ ...DEFAULT_WINDOW }] });
-                  }}
+                  onClick={() => onExceptionsChange(changeClosedDateToOpen(ex, d.date))}
                 >
                   Change to open hours
                 </button>
@@ -348,10 +378,7 @@ function ExceptionsSection({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    onClosedDatesChange([...closedDates, d.date]);
-                    onOpeningHoursChange(omit(openingHours, d.date));
-                  }}
+                  onClick={() => onExceptionsChange(markDateClosedInstead(ex, d.date))}
                 >
                   Mark closed instead
                 </button>
@@ -503,8 +530,7 @@ export function OpeningHoursEditor({
             closedDates={closedDates}
             openingHours={openingHours}
             days={days}
-            onClosedDatesChange={(next) => onChange({ ...state, closedDates: next })}
-            onOpeningHoursChange={(next) => onChange({ ...state, openingHours: next })}
+            onExceptionsChange={(next) => onChange({ ...state, ...next })}
           />
         </>
       )}

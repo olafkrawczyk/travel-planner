@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { MAX_TRIP_DAYS, useStore } from "../store";
-import type { AnySampleData } from "../tripFactory";
+import { localToday, type AnySampleData } from "../tripFactory";
 import { tokyoSample } from "../samples/tokyo";
 import { warsawSample } from "../samples/warsaw";
 import { tokyoHakoneSample } from "../samples/tokyo-hakone";
@@ -276,8 +276,10 @@ export function TripList() {
   const showImportError = importError !== null && importError !== dismissedError;
 
   useEffect(() => {
-    const today = new Date().toISOString().slice(0, 10);
-    const weekLater = new Date(Date.now() + 4 * 86_400_000).toISOString().slice(0, 10);
+    // Local "today" (toISOString() is the UTC date — off by one near local
+    // midnight outside UTC); the +4 day arithmetic stays UTC-based.
+    const today = localToday();
+    const weekLater = new Date(Date.parse(`${today}T00:00:00Z`) + 4 * 86_400_000).toISOString().slice(0, 10);
     setStart(today);
     setEnd(weekLater);
   }, []);

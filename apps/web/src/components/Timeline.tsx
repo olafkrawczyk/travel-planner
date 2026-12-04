@@ -6,6 +6,25 @@ import { formatDuration } from "../format";
 import { isDayCarAvailable } from "../rentals";
 import { upsertTravelOverride } from "../travelOverrides";
 import { CarIcon } from "./StaysPanel";
+import { DebouncedInput } from "./DebouncedInput";
+
+/** Validate a committed day start/end time draft: returns the new "HH:MM"
+ *  value, or null when it's empty/malformed or unchanged (no mutation, so no
+ *  undo entry and no re-solve). */
+export function nextDayTime(raw: string, current: string): string | null {
+  if (!/^\d{2}:\d{2}$/.test(raw)) return null;
+  return raw === current ? null : raw;
+}
+
+/** Parse the leg travel-time override draft: whole minutes ≥ 0, or null
+ *  for empty/invalid input (don't submit a silent 0). */
+export function parseLegMinutes(raw: string): number | null {
+  const t = raw.trim();
+  if (t === "") return null;
+  const n = Number(t);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(n);
+}
 
 function timeToMins(t: string) {
   if (!t) return 0;
@@ -325,30 +344,34 @@ function DaySection(props: {
           )}
         </h3>
         <span className="day-times">
-          <input
+          <DebouncedInput
             type="time"
             className="time-input-inline"
             value={day.start}
             title="Edit day start time"
             onClick={(e) => e.stopPropagation()}
-            onChange={(e) =>
-              mutateTrip((draft) => {
-                draft.days[dayIndex]!.start = e.target.value || day.start;
-              })
-            }
+            onCommit={(v) => {
+              const next = nextDayTime(v, day.start);
+              if (next !== null)
+                mutateTrip((draft) => {
+                  draft.days[dayIndex]!.start = next;
+                });
+            }}
           />
           <span className="time-sep">–</span>
-          <input
+          <DebouncedInput
             type="time"
             className="time-input-inline"
             value={day.end}
             title="Edit day end time"
             onClick={(e) => e.stopPropagation()}
-            onChange={(e) =>
-              mutateTrip((draft) => {
-                draft.days[dayIndex]!.end = e.target.value || day.end;
-              })
-            }
+            onCommit={(v) => {
+              const next = nextDayTime(v, day.end);
+              if (next !== null)
+                mutateTrip((draft) => {
+                  draft.days[dayIndex]!.end = next;
+                });
+            }}
           />
         </span>
         {plan && plan.slackMin < 0 && (
@@ -596,26 +619,30 @@ function DaySettings({ dayIndex }: { dayIndex: number }) {
     <div className="day-settings">
       <label>
         Start
-        <input
+        <DebouncedInput
           type="time"
           value={day.start}
-          onChange={(e) =>
-            mutateTrip((draft) => {
-              draft.days[dayIndex]!.start = e.target.value || day.start;
-            })
-          }
+          onCommit={(v) => {
+            const next = nextDayTime(v, day.start);
+            if (next !== null)
+              mutateTrip((draft) => {
+                draft.days[dayIndex]!.start = next;
+              });
+          }}
         />
       </label>
       <label>
         End
-        <input
+        <DebouncedInput
           type="time"
           value={day.end}
-          onChange={(e) =>
-            mutateTrip((draft) => {
-              draft.days[dayIndex]!.end = e.target.value || day.end;
-            })
-          }
+          onCommit={(v) => {
+            const next = nextDayTime(v, day.end);
+            if (next !== null)
+              mutateTrip((draft) => {
+                draft.days[dayIndex]!.end = next;
+              });
+          }}
         />
       </label>
       <DayLocationFields dayIndex={dayIndex} />
@@ -816,8 +843,8 @@ function LegRow({
           className="leg-edit"
           onSubmit={(e) => {
             e.preventDefault();
-            const mins = Math.max(0, Math.round(Number(value)) || 0);
-            onOverride(leg.fromId, leg.toId, mins);
+            const mins = parseLegMinutes(value);
+            if (mins !== null) onOverride(leg.fromId, leg.toId, mins);
             setEditing(false);
           }}
         >
@@ -830,12 +857,29 @@ function LegRow({
             onBlur={() => setEditing(false)}
           />
           min
-          <button type="submit" className="icon-btn leg-edit-submit" aria-label="Save travel time" title="Save travel time">
+          <button
+            type="submit"
+            className="icon-btn leg-edit-submit"
+            aria-label="Save travel time"
+            title="Save travel time"
+            // Keep focus in the input so its onBlur doesn't unmount the form
+            // before this click can submit it.
+            onMouseDown={(e) => e.preventDefault()}
+          >
             <CheckIcon />
           </button>
         </form>
       ) : (
-        <button className="leg-minutes tnum" title="Click to override travel time" onClick={() => setEditing(true)}>
+        <button
+          className="leg-minutes tnum"
+          title="Click to override travel time"
+          onClick={() => {
+            // Re-seed from the current leg each time editing opens (the
+            // initial useState value goes stale after re-solves).
+            setValue(String(Math.round(leg.minutes)));
+            setEditing(true);
+          }}
+        >
           {Math.round(leg.minutes)} min {leg.mode}
         </button>
       )}

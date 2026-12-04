@@ -13,6 +13,12 @@ const photon = new PhotonClient({
 
 const DEBOUNCE_MS = 300;
 
+/** A superseded/cancelled geocoding request — not a real failure, so it's
+ *  ignored silently rather than shown as "Search failed". */
+export function isAbortError(e: unknown): boolean {
+  return typeof e === "object" && e !== null && (e as { name?: unknown }).name === "AbortError";
+}
+
 function SearchIcon() {
   return (
     <svg
@@ -55,6 +61,9 @@ export function SearchBox() {
 
   useEffect(() => {
     if (debounced.length < 3) {
+      // Invalidate any in-flight request so its late response can't
+      // repopulate results under a now-short/empty box.
+      seq.current++;
       setResults([]);
       setError(null);
       setBusy(false);
@@ -68,7 +77,8 @@ export function SearchBox() {
       .then((r) => {
         if (seq.current === mySeq) setResults(r);
       })
-      .catch(() => {
+      .catch((e: unknown) => {
+        if (isAbortError(e)) return;
         if (seq.current === mySeq) {
           setResults([]);
           setError("Search failed — check your connection and try again.");
@@ -78,6 +88,14 @@ export function SearchBox() {
         if (seq.current === mySeq) setBusy(false);
       });
   }, [debounced]);
+
+  // Drop any in-flight response on unmount.
+  useEffect(
+    () => () => {
+      seq.current++;
+    },
+    [],
+  );
 
   function add(result: GeoResult) {
     addPlace({
@@ -91,12 +109,19 @@ export function SearchBox() {
       osmId: result.osmId,
       notes: [result.street, result.city, result.country].filter(Boolean).join(", "),
     });
+    seq.current++;
     setQuery("");
+    // Reset the debounced value too, or "No results found." flashes for
+    // the debounce window after the results are cleared.
+    setDebounced("");
     setResults([]);
     setError(null);
+    setBusy(false);
   }
 
   function clearSearch() {
+    seq.current++;
+    setBusy(false);
     setQuery("");
     setDebounced("");
     setResults([]);

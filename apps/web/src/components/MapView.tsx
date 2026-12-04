@@ -5,6 +5,7 @@ import type { Category, Itinerary, Place, Trip } from "@app/domain";
 import { BASE_MARKER_COLOR, dayColor, useStore } from "../store";
 import { hotelNeedsLocation } from "./StaysPanel";
 import { ErrorBoundary, CrashFallbackShell, type CrashFallbackProps } from "./ErrorBoundary";
+import { isHotelPlace, routeCoordKey } from "./mapGeometry";
 
 /**
  * Required attribution (release audit BLOCKER #1). OpenFreeMap's usage
@@ -64,11 +65,6 @@ const CATEGORY_LABEL: Record<Category, string> = {
   other: "place",
 };
 
-/** Hotels (by category) are the lodging/base markers; `dwellMin === 0` is
- *  the legacy base heuristic kept for places without an explicit category. */
-function isHotelPlace(place: Place): boolean {
-  return place.category === "hotel" || place.dwellMin === 0;
-}
 
 /** Marker fill colour: bases use the fixed base-marker colour, scheduled
  *  places use their day's colour, and unscheduled non-hotel places get no
@@ -100,7 +96,7 @@ function markersFor(trip: Trip, itinerary: Itinerary | null, showBases: boolean)
     });
   });
   return trip.places
-    .filter((p) => showBases || p.dwellMin !== 0) // hidden bases: no hotel markers, routes unchanged
+    .filter((p) => showBases || !isHotelPlace(p)) // hidden bases: no hotel markers, routes unchanged
     .map((p) => {
     const m = byPlace.get(p.id);
     const dayIndex = m?.dayIndex ?? -1;
@@ -177,6 +173,7 @@ function routeFeatures(
   hiddenDays: Set<string>,
   activeDayId: string | null,
   hoveredPlaceId: string | null,
+  /** Road polylines keyed by `routeCoordKey` of the day's coordinates. */
   routeGeometries: Record<string, [number, number][]>,
 ): GeoJSON.FeatureCollection<GeoJSON.LineString> {
   const byId = new Map(trip.places.map((p) => [p.id, p]));
@@ -198,8 +195,9 @@ function routeFeatures(
     }
     if (rawCoords.length < 2) return;
 
-    // Use road polyline if available, otherwise direct diagram geometry
-    const coordinates = routeGeometries[plan.dayId] ?? rawCoords;
+    // Use road polyline if one was fetched for exactly this coordinate
+    // sequence, otherwise direct diagram geometry.
+    const coordinates = routeGeometries[routeCoordKey(rawCoords)] ?? rawCoords;
 
     const isFocused = hoveredDayId
       ? plan.dayId === hoveredDayId
@@ -622,12 +620,12 @@ function MapViewInner() {
     }
 
     const fetchAll = async () => {
-      for (const { dayId, coords } of toFetch) {
+      for (const { coords } of toFetch) {
         if (cancelled) return;
-        const cacheKey = coords.map(([lng, lat]) => `${lng.toFixed(5)},${lat.toFixed(5)}`).join(";");
+        const cacheKey = routeCoordKey(coords);
         if (polylineCache.has(cacheKey)) {
           const cached = polylineCache.get(cacheKey)!;
-          setRouteGeometries((prev) => (prev[dayId] === cached ? prev : { ...prev, [dayId]: cached }));
+          setRouteGeometries((prev) => (prev[cacheKey] === cached ? prev : { ...prev, [cacheKey]: cached }));
           continue;
         }
 
@@ -641,7 +639,7 @@ function MapViewInner() {
               const polyline = data.routes[0].geometry.coordinates as [number, number][];
               polylineCache.set(cacheKey, polyline);
               if (!cancelled) {
-                setRouteGeometries((prev) => ({ ...prev, [dayId]: polyline }));
+                setRouteGeometries((prev) => ({ ...prev, [cacheKey]: polyline }));
               }
             }
           }

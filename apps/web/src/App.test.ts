@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeShareOpenError } from "./App";
+import { describeShareOpenError, isEditableTarget } from "./App";
 import { ShareError } from "./share";
 
 // Pure-logic coverage for the shared-trip-open error copy (P2 #6) — no
@@ -43,5 +43,23 @@ describe("describeShareOpenError", () => {
     expect(describeShareOpenError("plain string throw")).toBe(
       "Could not open shared trip — the link may be corrupted or out of date.",
     );
+  });
+});
+
+describe("isEditableTarget (global shortcuts skip text editing)", () => {
+  it("treats text inputs, textarea, select and contenteditable as editable", () => {
+    expect(isEditableTarget({ tagName: "INPUT", type: "text" })).toBe(true);
+    expect(isEditableTarget({ tagName: "INPUT", type: "number" })).toBe(true);
+    expect(isEditableTarget({ tagName: "INPUT", type: "time" })).toBe(true);
+    expect(isEditableTarget({ tagName: "TEXTAREA" })).toBe(true);
+    expect(isEditableTarget({ tagName: "SELECT" })).toBe(true);
+    expect(isEditableTarget({ tagName: "DIV", isContentEditable: true })).toBe(true);
+  });
+  it("leaves non-text targets to the global shortcuts", () => {
+    expect(isEditableTarget({ tagName: "INPUT", type: "checkbox" })).toBe(false);
+    expect(isEditableTarget({ tagName: "BUTTON" })).toBe(false);
+    expect(isEditableTarget({ tagName: "BODY", isContentEditable: false })).toBe(false);
+    expect(isEditableTarget(null)).toBe(false);
+    expect(isEditableTarget({})).toBe(false);
   });
 });

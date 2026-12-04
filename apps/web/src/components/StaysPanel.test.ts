@@ -7,6 +7,7 @@ import {
   formatSavingsMin,
   gmapsHotelSearchLink,
   hotelNeedsLocation,
+  parseNightsDraft,
   suggestedBaseBadgeText,
 } from "./StaysPanel";
 
@@ -135,5 +136,27 @@ describe("defaultRecommendationOpen", () => {
 
   it("is closed once the hotel has a deliberate (non-placeholder) location", () => {
     expect(defaultRecommendationOpen(place({ notes: "The Grand Hyatt, Shinjuku" }))).toBe(false);
+  });
+});
+
+describe("parseNightsDraft (NightsInput commit guard)", () => {
+  it("accepts whole integers within [min, max]", () => {
+    expect(parseNightsDraft("3", 1, 5)).toBe(3);
+    expect(parseNightsDraft(" 1 ", 1, 5)).toBe(1);
+    expect(parseNightsDraft("5", 1, 5)).toBe(5);
+  });
+  it("rejects fractional values (would create fractional day indices)", () => {
+    expect(parseNightsDraft("2.5", 1, 5)).toBeNull();
+    expect(parseNightsDraft("2.0", 1, 5)).toBeNull();
+  });
+  it("rejects empty input instead of committing 0", () => {
+    expect(parseNightsDraft("", 1, 5)).toBeNull();
+    expect(parseNightsDraft("abc", 1, 5)).toBeNull();
+    expect(parseNightsDraft("1e1", 1, 20)).toBeNull();
+  });
+  it("rejects out-of-range values", () => {
+    expect(parseNightsDraft("0", 1, 5)).toBeNull();
+    expect(parseNightsDraft("6", 1, 5)).toBeNull();
+    expect(parseNightsDraft("-1", 1, 5)).toBeNull();
   });
 });

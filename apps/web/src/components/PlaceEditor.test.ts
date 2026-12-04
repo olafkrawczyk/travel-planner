@@ -1,9 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { Day, Place, TimeWindow, WeeklyPattern } from "@app/domain";
 import type { WeeklyProposal } from "@app/geo";
-import { clearDanglingDayLocations, collectRegionOptions, isAutoRegionName } from "./PlaceEditor";
+import {
+  clearDanglingDayLocations,
+  collectRegionOptions,
+  isAutoRegionName,
+  parseCoordDraft,
+  parseDwellDraft,
+} from "./PlaceEditor";
 import {
   buildOpeningHoursFields,
+  changeClosedDateToOpen,
+  markDateClosedInstead,
+  removeDateException,
   defaultWeeklyPattern,
   deriveOpeningHoursLocalState,
   type OpeningHoursLocalState,
@@ -402,5 +411,72 @@ describe("proposalDiffIsEmpty", () => {
         changedExceptions: [],
       }),
     ).toBe(false);
+  });
+});
+
+// Regression: the exceptions section used to fire two separate onChange
+// calls from the same stale state, so the second clobbered the first.
+// Each transition is now a single combined update.
+describe("date-exception transitions (single combined update)", () => {
+  const W = { start: "09:00", end: "17:00" };
+  it("removeDateException drops a closed date", () => {
+    expect(removeDateException({ closedDates: ["2025-01-01", "2025-01-02"], openingHours: {} }, "2025-01-01")).toEqual({
+      closedDates: ["2025-01-02"],
+      openingHours: {},
+    });
+  });
+  it("removeDateException drops an open-window exception", () => {
+    expect(
+      removeDateException({ closedDates: [], openingHours: { "2025-01-01": [W], "2025-01-02": [W] } }, "2025-01-01"),
+    ).toEqual({ closedDates: [], openingHours: { "2025-01-02": [W] } });
+  });
+  it("changeClosedDateToOpen moves the date out of closedDates into openingHours", () => {
+    const next = changeClosedDateToOpen({ closedDates: ["2025-01-01"], openingHours: {} }, "2025-01-01");
+    expect(next.closedDates).toEqual([]);
+    expect(next.openingHours).toEqual({ "2025-01-01": [W] });
+  });
+  it("markDateClosedInstead moves the date out of openingHours into closedDates", () => {
+    const next = markDateClosedInstead({ closedDates: [], openingHours: { "2025-01-01": [W] } }, "2025-01-01");
+    expect(next).toEqual({ closedDates: ["2025-01-01"], openingHours: {} });
+  });
+  it("does not mutate the input", () => {
+    const ex = { closedDates: ["2025-01-01"], openingHours: { "2025-01-02": [W] } };
+    const snap = JSON.parse(JSON.stringify(ex));
+    removeDateException(ex, "2025-01-01");
+    changeClosedDateToOpen(ex, "2025-01-01");
+    markDateClosedInstead(ex, "2025-01-02");
+    expect(ex).toEqual(snap);
+  });
+});
+
+describe("parseCoordDraft", () => {
+  it("parses valid numbers, including negatives", () => {
+    expect(parseCoordDraft("35.5", 90, 1)).toBe(35.5);
+    expect(parseCoordDraft("-122.25", 180, 1)).toBe(-122.25);
+    expect(parseCoordDraft("0", 90, 1)).toBe(0);
+  });
+  it("falls back to the original coordinate for empty/partial/invalid drafts (never 0,0)", () => {
+    expect(parseCoordDraft("", 90, 35.6)).toBe(35.6);
+    expect(parseCoordDraft("-", 90, 35.6)).toBe(35.6);
+    expect(parseCoordDraft("abc", 180, 139.7)).toBe(139.7);
+  });
+  it("rejects out-of-range values", () => {
+    expect(parseCoordDraft("91", 90, 10)).toBe(10);
+    expect(parseCoordDraft("-181", 180, 10)).toBe(10);
+  });
+});
+
+describe("parseDwellDraft", () => {
+  it("rounds and clamps valid values", () => {
+    expect(parseDwellDraft("45", 60)).toBe(45);
+    expect(parseDwellDraft("12.6", 60)).toBe(13);
+    expect(parseDwellDraft("5000", 60)).toBe(1440);
+    expect(parseDwellDraft("-5", 60)).toBe(0);
+    expect(parseDwellDraft("0", 60)).toBe(0);
+  });
+  it("keeps the fallback for empty/invalid drafts", () => {
+    expect(parseDwellDraft("", 90)).toBe(90);
+    expect(parseDwellDraft("  ", 90)).toBe(90);
+    expect(parseDwellDraft("x", 90)).toBe(90);
   });
 });

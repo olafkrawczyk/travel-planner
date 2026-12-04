@@ -1,10 +1,29 @@
 import { useStore, type Flags } from "../store";
 import { setSolverLogEnabled, solverLogEnabled } from "../worker/log";
 import { syncWorkerLogging } from "../worker/solverClient";
+import { DebouncedInput } from "./DebouncedInput";
+
+/** Parse a numeric dev-panel draft. Empty/non-finite/negative input → null
+ *  (ignored — never written to flags as 0); `positive` also rejects 0 (e.g.
+ *  a walking speed of 0 would make every walk infinite). */
+export function parseFlagNumber(raw: string, positive: boolean): number | null {
+  const t = raw.trim();
+  if (t === "") return null;
+  const n = Number(t);
+  if (!Number.isFinite(n) || n < 0 || (positive && n === 0)) return null;
+  return n;
+}
+
+/** Flags where 0 is a legitimate value; every other numeric flag must be > 0. */
+const ZERO_OK: ReadonlySet<keyof Flags> = new Set<keyof Flags>([
+  "transitOverheadMin",
+  "regionalOverheadMin",
+  "osrmMaxNodes",
+]);
 
 /**
  * Hidden dev panel (design decision 9, task 10.2): heuristic constants and
- * solver-strategy flags. Open with Ctrl/Cmd+Alt+D.
+ * solver-strategy flags. Open with Ctrl/Cmd+Shift+D.
  */
 export function DevPanel() {
   const open = useStore((s) => s.devPanelOpen);
@@ -16,11 +35,14 @@ export function DevPanel() {
   const num = (key: keyof Flags, label: string, step = 0.1) => (
     <label key={key}>
       {label}
-      <input
+      <DebouncedInput
         type="number"
         step={step}
-        value={flags[key] as number}
-        onChange={(e) => updateFlags({ [key]: Number(e.target.value) } as Partial<Flags>)}
+        value={String(flags[key] as number)}
+        onCommit={(raw) => {
+          const n = parseFlagNumber(raw, !ZERO_OK.has(key));
+          if (n !== null && n !== flags[key]) updateFlags({ [key]: n } as Partial<Flags>);
+        }}
       />
     </label>
   );

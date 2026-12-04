@@ -606,6 +606,15 @@ function RentalCoverageBar({ rentals, days }: { rentals: CarRental[]; days: { da
   );
 }
 
+/** Parse a nights draft: only a whole integer within [min, max] is
+ *  accepted ("2.5", "", "abc", out-of-range → null, i.e. revert). */
+export function parseNightsDraft(draft: string, min: number, max: number): number | null {
+  const t = draft.trim();
+  if (!/^-?\d+$/.test(t)) return null;
+  const n = Number(t);
+  return Number.isSafeInteger(n) && n >= min && n <= max ? n : null;
+}
+
 /** Nights number input, held in local draft state so keystrokes don't push
  *  intermediate values (e.g. the "1" while typing "10") through the store.
  *  Commits on blur and on Enter; Escape reverts to the derived value. The
@@ -631,8 +640,8 @@ function NightsInput({
   const [draft, setDraft] = useState(String(nights));
 
   function commit() {
-    const n = Number(draft);
-    if (Number.isFinite(n) && n !== nights) onCommit(n);
+    const n = parseNightsDraft(draft, min, max);
+    if (n !== null && n !== nights) onCommit(n);
     else setDraft(String(nights));
   }
 

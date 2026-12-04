@@ -123,6 +123,9 @@ export function DayStrip() {
               title={summary}
               onClick={() => selectDay(day.id, i)}
               onKeyDown={(e) => {
+                // Ignore keys bubbling from inner controls (e.g. the
+                // "Focus day N" button) so they keep their own activation.
+                if (e.target !== e.currentTarget) return;
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();
                   selectDay(day.id, i);

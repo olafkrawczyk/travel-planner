@@ -18,7 +18,7 @@ A browser-only, day-by-day trip planner with a real itinerary solver (aTourist T
 - **Undo/redo** — across all edits (buttons + Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z or Ctrl/Cmd+Y).
 - **Persistence** — IndexedDB (Dexie) behind a `TripRepository` interface, versioned zod-validated schemas, JSON export/import with clear error display.
 - **PWA** — installable, offline-capable app shell + trip data (map tiles are never pre-cached).
-- **Hidden dev panel** — heuristic constants and solver-strategy flags; open with **Ctrl/Cmd+Alt+D**.
+- **Hidden dev panel** — heuristic constants and solver-strategy flags; open with **Ctrl/Cmd+Shift+D**.
 
 ## Solver performance
 

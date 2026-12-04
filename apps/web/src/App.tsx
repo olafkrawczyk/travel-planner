@@ -31,6 +31,35 @@ export function describeShareOpenError(e: unknown): string {
   return "Could not open shared trip — the link may be corrupted or out of date.";
 }
 
+/** Input types that don't accept text — global shortcuts still apply there. */
+const NON_TEXT_INPUT_TYPES = new Set([
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+  "range",
+  "color",
+  "file",
+  "image",
+]);
+
+/** Whether a keydown target is somewhere the user types text, so global
+ *  shortcuts (undo/redo/regenerate) must not hijack native text editing.
+ *  Duck-typed (no `instanceof HTMLElement`) so it's testable without a DOM. */
+export function isEditableTarget(target: unknown): boolean {
+  if (!target || typeof target !== "object") return false;
+  const el = target as { tagName?: unknown; type?: unknown; isContentEditable?: unknown };
+  if (el.isContentEditable === true) return true;
+  const tag = typeof el.tagName === "string" ? el.tagName.toUpperCase() : "";
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag === "INPUT") {
+    const type = typeof el.type === "string" ? el.type.toLowerCase() : "text";
+    return !NON_TEXT_INPUT_TYPES.has(type);
+  }
+  return false;
+}
+
 /**
  * Root crash fallback (release audit BLOCKER #2). Reads/writes the store via
  * `useStore.getState()`/`useStore.setState()` rather than the `useStore(...)`
@@ -76,6 +105,13 @@ function AppCrashFallback({ error, errorInfo, retry }: CrashFallbackProps) {
       editingPlaceId: null,
       pendingCoords: null,
     });
+    // Also invalidate any in-flight solve so a late result can't repopulate
+    // the closed trip. Best-effort: the store may be the thing that crashed.
+    try {
+      useStore.getState().closeTrip();
+    } catch {
+      /* ignore — the plain setState above already cleared the trip */
+    }
     retry();
   }
 
@@ -145,12 +181,15 @@ export function App() {
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
       const mod = e.ctrlKey || e.metaKey;
+      // Dev-panel toggle works everywhere (no native text meaning to clash with).
       if (mod && e.shiftKey && e.key.toLowerCase() === "d") {
         e.preventDefault();
         toggleDevPanel();
         return;
       }
       if (!mod) return;
+      // Leave native text undo/redo/newline alone while typing.
+      if (isEditableTarget(e.target)) return;
       if (e.key.toLowerCase() === "z" && !e.shiftKey) {
         e.preventDefault();
         undo();

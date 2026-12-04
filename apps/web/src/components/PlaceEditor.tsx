@@ -71,6 +71,28 @@ export function clearDanglingDayLocations(days: Trip["days"], deletedPlaceId: st
   }
 }
 
+/**
+ * Parse a lat/lng text draft on Save. Lat/lng inputs keep the raw string
+ * while editing (so "" and "-" are typeable); anything non-numeric, empty,
+ * or outside [-limit, limit] falls back to the original coordinate rather
+ * than silently becoming 0 (which used to drop the place at 0,0).
+ */
+export function parseCoordDraft(draft: string, limit: number, fallback: number): number {
+  const t = draft.trim();
+  if (t === "") return fallback;
+  const n = Number(t);
+  return Number.isFinite(n) && Math.abs(n) <= limit ? n : fallback;
+}
+
+/** Parse the dwell-minutes text draft on Save: a finite number is rounded
+ *  and clamped to [0, 1440]; empty/invalid input keeps `fallback`. */
+export function parseDwellDraft(draft: string, fallback: number): number {
+  const t = draft.trim();
+  const n = t === "" ? NaN : Number(t);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(1440, Math.round(n)));
+}
+
 /** Place editor modal: create (from map click) or edit (task 7.4). */
 export function PlaceEditor() {
   const trip = useStore((s) => s.currentTrip);
@@ -163,7 +185,7 @@ function PlaceEditorInner(props: {
   const { place, coords, days, timezone, existingRegions, onClose, onSave, onDelete } = props;
   const [name, setName] = useState(place?.name ?? "");
   const [category, setCategory] = useState<Category>(place?.category ?? "other");
-  const [dwell, setDwell] = useState(place?.dwellMin ?? 60);
+  const [dwell, setDwell] = useState(String(place?.dwellMin ?? 60));
   const [priority, setPriority] = useState<1 | 2 | 3>(place?.priority ?? 2);
   const [appointmentDay, setAppointmentDay] = useState(place?.appointment?.dayId ?? "");
   const [appointmentTime, setAppointmentTime] = useState(place?.appointment?.start ?? "14:00");
@@ -178,8 +200,10 @@ function PlaceEditorInner(props: {
   const [addingRegion, setAddingRegion] = useState(false);
   const regionOptions = collectRegionOptions(existingRegions, addingRegion ? undefined : region);
   const [notes, setNotes] = useState(place?.notes ?? "");
-  const [lat, setLat] = useState(coords.lat);
-  const [lng, setLng] = useState(coords.lng);
+  // Text drafts (not numbers) so a cleared field or a lone "-" survive
+  // while typing; parsed and validated in save().
+  const [lat, setLat] = useState(String(coords.lat));
+  const [lng, setLng] = useState(String(coords.lng));
   const flags = useStore((s) => s.flags);
   // Hotels are sleep bases the solver never schedules as a stop — dwell,
   // priority, appointment and opening-hours controls are meaningless for
@@ -189,10 +213,10 @@ function PlaceEditorInner(props: {
 
   function save() {
     if (!name.trim()) return;
-    // Number inputs can yield NaN/±Infinity (cleared or outlandish input);
-    // fall back to the original coordinates so invalid numbers never reach the solver.
-    const safeLat = Number.isFinite(lat) ? lat : coords.lat;
-    const safeLng = Number.isFinite(lng) ? lng : coords.lng;
+    // Cleared/invalid/out-of-range drafts fall back to the original
+    // coordinates so invalid numbers never reach the solver.
+    const safeLat = parseCoordDraft(lat, 90, coords.lat);
+    const safeLng = parseCoordDraft(lng, 180, coords.lng);
     onSave(
       normalizePlace({
         id: place?.id ?? newPlaceId(),
@@ -200,7 +224,7 @@ function PlaceEditorInner(props: {
         lat: safeLat,
         lng: safeLng,
         category,
-        dwellMin: Math.max(0, Math.min(1440, Math.round(dwell) || 0)),
+        dwellMin: parseDwellDraft(dwell, place?.dwellMin ?? 60),
         priority,
         appointment:
           appointmentDay && appointmentTime
@@ -247,7 +271,7 @@ function PlaceEditorInner(props: {
                 min={0}
                 max={1440}
                 value={dwell}
-                onChange={(e) => setDwell(Number(e.target.value))}
+                onChange={(e) => setDwell(e.target.value)}
               />
             </label>
           )}
@@ -317,7 +341,7 @@ function PlaceEditorInner(props: {
               type="number"
               step="0.000001"
               value={lat}
-              onChange={(e) => setLat(e.target.value === "" ? 0 : Number(e.target.value))}
+              onChange={(e) => setLat(e.target.value)}
             />
           </label>
           <label>
@@ -326,13 +350,13 @@ function PlaceEditorInner(props: {
               type="number"
               step="0.000001"
               value={lng}
-              onChange={(e) => setLng(e.target.value === "" ? 0 : Number(e.target.value))}
+              onChange={(e) => setLng(e.target.value)}
             />
           </label>
         </div>
         {/* Visibility decision: keep this control visible under `routeFirst`
             (nearly every user, since `solverStrategy` only lives in the
-            hidden DevPanel behind Ctrl/Cmd+Alt+D) rather than hiding it.
+            hidden DevPanel behind Ctrl/Cmd+Shift+D) rather than hiding it.
             Region data a user enters under routeFirst is not lost or wasted
             — it's exactly what clusterFirst reads the moment someone flips
             the DevPanel switch — so hiding the field would make that data
@@ -402,7 +426,7 @@ function PlaceEditorInner(props: {
             {flags.solverStrategy !== "clusterFirst" && (
               <p className="hint" role="note">
                 Region only affects itinerary grouping when the Cluster-first solver strategy is
-                enabled (dev panel, Ctrl/Cmd+Alt+D) — with routeFirst it's kept but has no effect.
+                enabled (dev panel, Ctrl/Cmd+Shift+D) — with routeFirst it's kept but has no effect.
               </p>
             )}
           </label>
