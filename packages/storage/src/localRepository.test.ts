@@ -203,6 +203,24 @@ describe("LocalRepository", () => {
     expect(trips.map((x) => x.id)).toEqual(["trip_1"]); // the corrupt row is excluded...
     expect(failedCount).toBe(1); // ...but its loss is signalled, not silent
   });
+
+  it("list()/get() treat a row from a newer schemaVersion as failed and never rewrite it stripped", async () => {
+    const future = JSON.stringify({ ...sampleTrip("future"), schemaVersion: schemaVersion + 1, futureField: "keep me" });
+    const raw = repo as unknown as {
+      trips: {
+        put(row: { id: string; json: string }): Promise<unknown>;
+        get(id: string): Promise<{ json: string } | undefined>;
+      };
+    };
+    await raw.trips.put({ id: "future", json: future });
+
+    const { trips, failedCount } = await repo.list();
+    expect(trips).toEqual([]);
+    expect(failedCount).toBe(1);
+    expect(await repo.get("future")).toBeUndefined();
+    // The stored row is untouched (no lossy write-back).
+    expect((await raw.trips.get("future"))!.json).toBe(future);
+  });
 });
 
 // Cross-tab write-conflict detection (release audit item 3): two tabs editing

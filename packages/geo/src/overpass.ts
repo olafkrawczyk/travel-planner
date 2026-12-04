@@ -39,6 +39,15 @@ const RELEVANT_TAGS = ["opening_hours", "name:en", "name:ja"] as const;
 
 interface OverpassResponse {
   elements?: { tags?: Record<string, unknown> }[];
+  /** Set by Overpass on runtime errors/timeouts (often with an empty `elements`). */
+  remark?: string;
+}
+
+/** A fetch outcome plus whether it is safe to cache (a timed-out query's
+ *  empty answer is not a real "no such element"). */
+interface FetchOutcome {
+  tags: Record<string, string> | null;
+  cacheable: boolean;
 }
 
 // --- Shared queue / rate limiter (module-level, see file header) ----------
@@ -55,6 +64,10 @@ let queueTail: Promise<void> = Promise.resolve();
 let nextAllowedAt = 0;
 /** Grows on consecutive un-annotated 429/503s, resets to 0 on any success. */
 let currentBackoffMs = 0;
+/** Requests currently queued/running, keyed by `${baseUrl}|${canonical id}`.
+ *  Module-level (like the queue) because the app builds a fresh client per
+ *  lookup, so per-instance dedupe would never trigger. */
+const inFlight = new Map<string, Promise<FetchOutcome>>();
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -115,6 +128,7 @@ export function __resetOverpassQueueForTests(): void {
   queueTail = Promise.resolve();
   nextAllowedAt = 0;
   currentBackoffMs = 0;
+  inFlight.clear();
 }
 
 // --- Client -----------------------------------------------------------------
@@ -150,12 +164,22 @@ export class OverpassClient {
     const cached = this.cache.get(key);
     if (cached !== undefined) return cached;
     const parsed = parseOsmId(key);
-    const tags = await scheduleOverpassTask(() => this.fetchNow(parsed));
-    this.cache.set(key, tags);
+    const flightKey = `${this.baseUrl}|${key}`;
+    let pending = inFlight.get(flightKey);
+    if (!pending) {
+      pending = scheduleOverpassTask(() => this.fetchNow(parsed));
+      inFlight.set(flightKey, pending);
+      const clear = () => {
+        if (inFlight.get(flightKey) === pending) inFlight.delete(flightKey);
+      };
+      pending.then(clear, clear);
+    }
+    const { tags, cacheable } = await pending;
+    if (cacheable) this.cache.set(key, tags);
     return tags;
   }
 
-  private async fetchNow(parsed: ParsedOsmId): Promise<Record<string, string> | null> {
+  private async fetchNow(parsed: ParsedOsmId): Promise<FetchOutcome> {
     const elementType = parsed.kind === "N" ? "node" : parsed.kind === "W" ? "way" : "relation";
     const query = `[out:json][timeout:25];${elementType}(${parsed.id});out tags;`;
     const url = `${this.baseUrl}/api/interpreter?data=${encodeURIComponent(query)}`;
@@ -171,15 +195,30 @@ export class OverpassClient {
       throw new OverpassError(`Overpass request failed: ${res.status}`, res.status, retryAfterMs);
     }
 
-    const json = (await res.json()) as OverpassResponse;
-    const tags = json.elements?.[0]?.tags;
-    if (!tags) return null; // missing element / no tags at all
+    let json: OverpassResponse;
+    try {
+      json = (await res.json()) as OverpassResponse;
+    } catch (e) {
+      throw new OverpassError(
+        `Overpass returned an invalid response: ${e instanceof Error ? e.message : String(e)}`,
+        res.status,
+      );
+    }
+    const tags = json?.elements?.[0]?.tags;
+    if (!tags) {
+      // Missing element / no tags at all. An empty answer with a `remark`
+      // (e.g. "Query timed out") is a server-side failure, not a real
+      // "element has no tags" — don't let it stick in the cache.
+      const remark = typeof json?.remark === "string" && json.remark.trim() !== "";
+      const empty = !json?.elements || json.elements.length === 0;
+      return { tags: null, cacheable: !(remark && empty) };
+    }
     const relevant: Record<string, string> = {};
     for (const k of RELEVANT_TAGS) {
       const v = tags[k];
       if (typeof v === "string" && v.trim()) relevant[k] = v;
     }
-    return relevant;
+    return { tags: relevant, cacheable: true };
   }
 }
 

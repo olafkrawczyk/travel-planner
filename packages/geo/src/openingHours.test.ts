@@ -81,6 +81,51 @@ describe("expandOpeningHours", () => {
   });
 });
 
+describe("expandOpeningHours regressions", () => {
+  it("handles DST days: next midnight is computed in local time (Europe/Berlin 2026-03-29)", () => {
+    const prev = process.env.TZ;
+    process.env.TZ = "Europe/Berlin";
+    try {
+      // 2026-03-29 is a Sunday and only 23 hours long in Berlin.
+      const windows = expandOpeningHours("Mo-Su 18:00-02:00", ["2026-03-29", "2026-03-30"]);
+      expect(windows).toEqual({
+        // 02:00 does not exist on 2026-03-29 in Berlin (clocks jump 02:00 -> 03:00),
+        // so Saturday's overnight window ends at 03:00 local. The bug produced 00:59
+        // for the evening window (hi = lo + 24h overshot into the next day).
+        "2026-03-29": [
+          { start: "00:00", end: "03:00" },
+          { start: "18:00", end: "23:59" },
+        ],
+        "2026-03-30": [
+          { start: "00:00", end: "02:00" },
+          { start: "18:00", end: "23:59" },
+        ],
+      });
+      // Fall-back day (25 hours long) as well.
+      const autumn = expandOpeningHours("Mo-Su 18:00-02:00", ["2026-10-25"]);
+      expect(autumn).toEqual({
+        "2026-10-25": [
+          { start: "00:00", end: "02:00" },
+          { start: "18:00", end: "23:59" },
+        ],
+      });
+    } finally {
+      if (prev === undefined) delete process.env.TZ;
+      else process.env.TZ = prev;
+    }
+  });
+
+  it("skips intervals whose state is unknown instead of treating them as open", () => {
+    // Known hours on weekdays, unknown on Saturday: Saturday must not become open all day.
+    const windows = expandOpeningHours("Mo-Fr 09:00-17:00; Sa unknown", ["2026-04-03", "2026-04-04"]);
+    expect(windows).toEqual({ "2026-04-03": [{ start: "09:00", end: "17:00" }] });
+  });
+
+  it("treats an expression that is unknown on every date as unusable (null), not open all day", () => {
+    expect(expandOpeningHours("Mo-Su unknown", ["2026-04-01", "2026-04-02"])).toBeNull();
+  });
+});
+
 describe("deriveWeeklyProposal", () => {
   it("returns null when the expansion is null (no tag / unparseable / 24-7)", () => {
     expect(deriveWeeklyProposal(null, ["2026-04-06"])).toBeNull();

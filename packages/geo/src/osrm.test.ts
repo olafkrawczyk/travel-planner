@@ -159,4 +159,62 @@ describe("OsrmClient.fetchTable", () => {
     expect(await client.fetchTable([])).toEqual([]);
     expect(fetchFn).not.toHaveBeenCalled();
   });
+
+  it("formats coordinates in fixed-point notation (never exponent form like 5e-7)", async () => {
+    const fetchFn = vi.fn().mockImplementation(() => jsonResponse({ durations: [[0, 0], [0, 0]] }));
+    const client = new OsrmClient({ fetchFn });
+    await client.fetchTable([
+      { lat: 0.0000012, lng: -0.0000001 },
+      { lat: 1e-7, lng: 12.3456789 },
+    ]);
+    const url = fetchFn.mock.calls[0]![0] as string;
+    expect(url).not.toMatch(/e-/);
+    expect(url).toContain("/table/v1/foot/0,0.000001;12.345679,0?");
+  });
+
+  it("passes an abort signal and maps a timeout to a typed network error", async () => {
+    const fetchFn = vi.fn().mockImplementation(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+        }),
+    );
+    const client = new OsrmClient({ fetchFn, timeoutMs: 20 });
+    const err = await client.fetchTable([{ lat: 0, lng: 0 }]).catch((e: unknown) => e);
+    expect(fetchFn.mock.calls[0]![1]?.signal).toBeInstanceOf(AbortSignal);
+    expect(err).toBeInstanceOf(OsrmError);
+    expect((err as OsrmError).kind).toBe("network");
+  });
+});
+
+describe("OsrmClient.fetchRoute", () => {
+  it("formats coordinates in fixed-point notation", async () => {
+    const fetchFn = vi.fn().mockImplementation(() =>
+      jsonResponse({ code: "Ok", routes: [{ geometry: { coordinates: [[0, 0]] } }] }),
+    );
+    const client = new OsrmClient({ fetchFn });
+    await client.fetchRoute([
+      { lat: 0.0000012, lng: 1 },
+      { lat: 2, lng: 3 },
+    ]);
+    const url = fetchFn.mock.calls[0]![0] as string;
+    expect(url).not.toMatch(/e-/);
+    expect(url).toContain("/route/v1/foot/1,0.000001;3,2?");
+  });
+
+  it("returns null (not a hang) when the request times out", async () => {
+    const fetchFn = vi.fn().mockImplementation(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+        }),
+    );
+    const client = new OsrmClient({ fetchFn, timeoutMs: 20 });
+    const res = await client.fetchRoute([
+      { lat: 0, lng: 0 },
+      { lat: 1, lng: 1 },
+    ]);
+    expect(res).toBeNull();
+    expect(fetchFn.mock.calls[0]![1]?.signal).toBeInstanceOf(AbortSignal);
+  });
 });

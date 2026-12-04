@@ -1,11 +1,32 @@
 import { z } from "zod";
+import { parseHHMM } from "./time";
 
 /** Stored-data schema version. Bump when schemas change; migrations live in migrations.ts. */
 export const schemaVersion = 4;
 
 export const IdSchema = z.string().min(1);
 
-export const TimeStringSchema = z.string().regex(/^\d{1,2}:\d{2}$/, "must be HH:mm");
+/**
+ * Strict "HH:mm" (00:00–23:59) — exactly what `parseHHMM` accepts, so a value
+ * that passes the schema can never crash the solver. Legacy data may carry
+ * "24:00" (an end-of-day "midnight" written before this was strict); it is
+ * normalized to "23:59" rather than rejected so those trips still load.
+ */
+export const TimeStringSchema = z.preprocess(
+  (v) => (v === "24:00" ? "23:59" : v),
+  z.string().regex(/^([01]?\d|2[0-3]):[0-5]\d$/, "must be HH:mm (00:00–23:59)"),
+);
+
+/** True when `s` is a real calendar date in YYYY-MM-DD form (rejects 2026-13-45, 2026-02-30). */
+function isCalendarDate(s: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
 
 export const ModeSchema = z.enum(["walk", "transit", "car"]);
 export type Mode = z.infer<typeof ModeSchema>;
@@ -23,10 +44,22 @@ export const CategorySchema = z.enum([
 ]);
 export type Category = z.infer<typeof CategorySchema>;
 
-export const TimeWindowSchema = z.object({
-  start: TimeStringSchema,
-  end: TimeStringSchema,
-});
+/**
+ * An opening window within one day. Overnight windows (end before start, e.g.
+ * 18:00–02:00) can never be scheduled by the solver (`feasibleVisit` needs
+ * `start + dwell <= close`), and this structure has no way to carry the
+ * after-midnight part onto the next day (weekly patterns and per-date maps
+ * are keyed per day), so the end is clamped to 23:59 instead of rejecting
+ * the trip — previously-stored trips with such windows keep loading. The
+ * synthetic `CLOSED_ALL_DAY` window below is never parsed through this
+ * schema, so its deliberately-inverted shape is unaffected.
+ */
+export const TimeWindowSchema = z
+  .object({
+    start: TimeStringSchema,
+    end: TimeStringSchema,
+  })
+  .transform((w) => (parseHHMM(w.end) < parseHHMM(w.start) ? { ...w, end: "23:59" } : w));
 export type TimeWindow = z.infer<typeof TimeWindowSchema>;
 
 export const AppointmentSchema = z.object({
@@ -146,7 +179,10 @@ export type Place = z.infer<typeof PlaceSchema>;
 
 export const DaySchema = z.object({
   id: IdSchema,
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "must be YYYY-MM-DD"),
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "must be YYYY-MM-DD")
+    .refine(isCalendarDate, "must be a real calendar date"),
   start: TimeStringSchema,
   end: TimeStringSchema,
   startLocation: z.union([IdSchema, z.literal("base")]),
@@ -217,18 +253,21 @@ export const TripSettingsSchema = z.object({
   detourFactor: z.number().positive().default(1.3),
   weights: z
     .object({
-      travel: z.number().default(1),
-      wait: z.number().default(0.5),
-      mustDropped: z.number().default(1000),
-      niceDropped: z.number().default(10),
-      dayImbalance: z.number().default(1),
+      travel: z.number().min(0).default(1),
+      wait: z.number().min(0).default(0.5),
+      mustDropped: z.number().min(0).default(1000),
+      niceDropped: z.number().min(0).default(10),
+      dayImbalance: z.number().min(0).default(1),
       // Cost per minute a day runs past its soft end time (force-relaxed days
       // are exempt — they opted in).
-      overBudget: z.number().default(3),
+      overBudget: z.number().min(0).default(3),
     })
     .default({}),
 });
 export type TripSettings = z.infer<typeof TripSettingsSchema>;
+
+/** Fully-defaulted settings (every zod default applied). */
+export const DEFAULT_TRIP_SETTINGS: TripSettings = TripSettingsSchema.parse({});
 
 /**
  * Hard ceiling on `TripSchema.days`, enforced for EVERY path a `Trip` can
@@ -288,7 +327,44 @@ export const TripSchema = z.object({
   settings: TripSettingsSchema,
   createdAt: z.string(),
   updatedAt: z.string(),
-});
+})
+  /**
+   * Cross-field integrity. Deliberately limited to duplicate ids: dangling
+   * references (a day's `baseStartId`/`baseEndId`/`startLocation`/
+   * `endLocation`, a place's `appointment.dayId`/`forceDayId`) and a day
+   * whose end is not after its start are NOT rejected here, because the app
+   * tolerates them by design — the solver's `validateTripInput` surfaces a
+   * dangling base at solve time with a "reassign the hotel in the Stays
+   * panel" recovery that requires the trip to still load, a dangling
+   * appointment/forced day just leaves the place unscheduled, and the day
+   * time inputs can transiently produce end <= start while editing. Rejecting
+   * any of those here would make the whole trip fail to load or save.
+   */
+  .superRefine((trip, ctx) => {
+    const dup = (ids: string[], path: "places" | "days", what: string) => {
+      const seen = new Set<string>();
+      ids.forEach((id, i) => {
+        if (seen.has(id)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [path, i, "id"],
+            message: `Duplicate ${what} id "${id}".`,
+          });
+        }
+        seen.add(id);
+      });
+    };
+    dup(
+      trip.places.map((p) => p.id),
+      "places",
+      "place",
+    );
+    dup(
+      trip.days.map((d) => d.id),
+      "days",
+      "day",
+    );
+  });
 export type Trip = z.infer<typeof TripSchema>;
 
 // ---- Solver output ----
@@ -460,6 +536,13 @@ export function openingHoursState(place: Place): OpeningHoursState {
 export function parseTrip(raw: unknown): Trip {
   const obj = (raw ?? {}) as Record<string, unknown>;
   const v = typeof obj.schemaVersion === "number" ? obj.schemaVersion : 0;
+  if (v > schemaVersion) {
+    // Written by a newer build: validating it here would strip the fields we
+    // don't know about, and storage would then write the stripped copy back.
+    throw new Error(
+      `Trip was saved by a newer version of the app (schema version ${v}; this version supports up to ${schemaVersion}).`,
+    );
+  }
   let cur = obj;
   for (let version = Math.max(1, v); version <= schemaVersion; version++) {
     const migrate = migrations[version];

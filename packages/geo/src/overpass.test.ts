@@ -242,4 +242,55 @@ describe("OverpassClient shared rate limiter", () => {
       vi.useRealTimers();
     }
   });
+
+  it("wraps an invalid JSON body in an OverpassError (no raw SyntaxError)", async () => {
+    const fetchFn = vi.fn().mockImplementation(
+      () => new Response("<html>busy</html>", { status: 200, headers: { "Content-Type": "text/html" } }),
+    );
+    const client = new OverpassClient({ fetchFn });
+    const err = await client.fetchOsmTags("N/1").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OverpassError);
+  });
+
+  it("dedupes concurrent requests for the same id, case-insensitively", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    try {
+      const fetchFn = vi.fn().mockImplementation(() => jsonResponse(wayPayload));
+      const client = new OverpassClient({ fetchFn });
+      const p1 = client.fetchOsmTags("N/2");
+      const p2 = client.fetchOsmTags("n/2");
+      const p3 = client.fetchOsmTags(" N/2 ");
+      await vi.advanceTimersByTimeAsync(5000);
+      const [a, b, c] = await Promise.all([p1, p2, p3]);
+      expect(fetchFn).toHaveBeenCalledTimes(1);
+      expect(b).toEqual(a);
+      expect(c).toEqual(a);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not cache an empty result that carries a remark (Overpass timeout/error)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    try {
+      const fetchFn = vi
+        .fn()
+        .mockImplementationOnce(() =>
+          jsonResponse({ elements: [], remark: "runtime error: Query timed out in \"query\" at line 1" }),
+        )
+        .mockImplementation(() => jsonResponse(wayPayload));
+      const client = new OverpassClient({ fetchFn });
+      const first = client.fetchOsmTags("W/123");
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(await first).toBeNull();
+      const second = client.fetchOsmTags("W/123");
+      await vi.advanceTimersByTimeAsync(2000);
+      expect((await second)?.opening_hours).toBe("Mo-Fr 09:00-17:00; Sa 10:00-14:00");
+      expect(fetchFn).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -31,6 +31,9 @@ export interface OsrmClientOptions {
   maxNodes?: number;
   /** Injectable fetch for tests. */
   fetchFn?: typeof fetch;
+  /** Per-request timeout in ms (default 10000). A timed-out request fails
+   *  like any other network error (`OsrmError("network")` / `null`). */
+  timeoutMs?: number;
 }
 
 export interface LatLng {
@@ -47,6 +50,19 @@ const DEFAULT_BASE_URL = "https://router.project-osrm.org";
  */
 export const DEFAULT_PROFILE = "foot";
 const DEFAULT_MAX_NODES = 100;
+const DEFAULT_TIMEOUT_MS = 10_000;
+
+/** Fixed-point coordinate (6 decimals ≈ 0.1 m) — a plain template literal
+ *  renders tiny values in exponent form ("5e-7"), which OSRM rejects.
+ *  Trailing zeros (and a negative zero) are trimmed to keep URLs short. */
+function coord(n: number): string {
+  const s = n.toFixed(6).replace(/\.?0+$/, "");
+  return s === "-0" ? "0" : s;
+}
+
+function coordList(coords: LatLng[]): string {
+  return coords.map((c) => `${coord(c.lng)},${coord(c.lat)}`).join(";");
+}
 
 /** OSRM /table response (only the fields we consume). */
 interface OsrmTableResponse {
@@ -58,12 +74,14 @@ export class OsrmClient {
   private profile: string;
   private maxNodes: number;
   private fetchFn: typeof fetch;
+  private timeoutMs: number;
 
   constructor(opts: OsrmClientOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.profile = opts.profile ?? DEFAULT_PROFILE;
     this.maxNodes = opts.maxNodes ?? DEFAULT_MAX_NODES;
     this.fetchFn = opts.fetchFn ?? ((url, init) => fetch(url, init));
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
   /**
@@ -80,13 +98,14 @@ export class OsrmClient {
     }
     if (coords.length === 0) return [];
 
-    const coordStr = coords.map((c) => `${c.lng},${c.lat}`).join(";");
+    const coordStr = coordList(coords);
     const url = `${this.baseUrl}/table/v1/${this.profile}/${coordStr}?annotations=duration`;
 
     let res: Response;
     try {
-      res = await this.fetchFn(url);
+      res = await this.fetchFn(url, { signal: AbortSignal.timeout(this.timeoutMs) });
     } catch (err) {
+      // Includes a timeout (AbortSignal.timeout rejects with a TimeoutError DOMException).
       throw new OsrmError("network", `OSRM request failed: ${String(err)}`, { cause: err });
     }
     if (!res.ok) {
@@ -111,12 +130,12 @@ export class OsrmClient {
    */
   async fetchRoute(coords: LatLng[]): Promise<[number, number][] | null> {
     if (coords.length < 2) return null;
-    const coordStr = coords.map((c) => `${c.lng},${c.lat}`).join(";");
+    const coordStr = coordList(coords);
     const url = `${this.baseUrl}/route/v1/${this.profile}/${coordStr}?overview=full&geometries=geojson`;
 
     let res: Response;
     try {
-      res = await this.fetchFn(url);
+      res = await this.fetchFn(url, { signal: AbortSignal.timeout(this.timeoutMs) });
     } catch {
       return null;
     }

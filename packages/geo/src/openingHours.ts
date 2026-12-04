@@ -24,8 +24,6 @@ export type OpeningHoursExpansion = Record<string, TimeWindow[]> | null;
  *  which the adapter does not receive → treat as unusable for the MVP. */
 const LOCATION_DEPENDENT = /\b(sunrise|sunset|dawn|dusk)\b/i;
 
-const MS_PER_DAY = 86_400_000;
-
 function pad(n: number): string {
   return String(n).padStart(2, "0");
 }
@@ -40,6 +38,16 @@ function hhmm(d: Date): string {
 function startOfDay(date: string): Date {
   const parts = date.split("-").map(Number);
   return new Date(parts[0] ?? 1970, (parts[1] ?? 1) - 1, parts[2] ?? 1, 0, 0, 0, 0);
+}
+
+/** Local midnight of the day after `day` (a local-midnight Date). Uses
+ *  calendar arithmetic rather than `+ 24h`, which is wrong on DST
+ *  transition days (23 or 25 hours long). */
+function nextMidnight(day: Date): Date {
+  const d = new Date(day.getTime());
+  d.setDate(d.getDate() + 1);
+  d.setHours(0, 0, 0, 0);
+  return d;
 }
 
 /**
@@ -64,20 +72,27 @@ export function expandOpeningHours(expr: string, dates: string[]): OpeningHoursE
 
   if (dates.length === 0) return {};
   const from = startOfDay(dates[0]!);
-  const to = new Date(startOfDay(dates[dates.length - 1]!).getTime() + MS_PER_DAY);
-  let intervals: [Date, Date, boolean, string | undefined][];
+  const to = nextMidnight(startOfDay(dates[dates.length - 1]!));
+  let allIntervals: [Date, Date, boolean, string | undefined][];
   try {
-    intervals = oh.getOpenIntervals(from, to);
+    allIntervals = oh.getOpenIntervals(from, to);
   } catch {
     // e.g. "PH off" without a country/position context.
     return null;
   }
+  // `unknown === true` intervals (e.g. "Mo-Su unknown", "Sa off \"call\"")
+  // say nothing about being open — never treat them as open windows.
+  const intervals = allIntervals.filter(([, , unknown]) => !unknown);
+  // Only unknown state on every date: there is nothing usable to propose,
+  // and an empty record would wrongly claim "closed on every date".
+  if (intervals.length === 0 && allIntervals.length > 0) return null;
 
   const result: Record<string, TimeWindow[]> = {};
   for (let i = 0; i < dates.length; i++) {
     const date = dates[i]!;
-    const lo = startOfDay(date).getTime();
-    const hi = lo + MS_PER_DAY;
+    const dayStart = startOfDay(date);
+    const lo = dayStart.getTime();
+    const hi = nextMidnight(dayStart).getTime();
     // Clip every interval to this day's bounds (overnight windows split).
     const clipped: [number, number][] = [];
     for (const [start, end] of intervals) {

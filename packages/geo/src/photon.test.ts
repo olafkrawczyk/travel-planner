@@ -84,4 +84,31 @@ describe("PhotonClient", () => {
     expect(cache.get("en:10:sensoji")).toHaveLength(1);
     expect(new MemoryGeoCache() instanceof MemoryGeoCache).toBe(true);
   });
+
+  it("only fetches the latest query of a burst; superseded searches settle with its result", async () => {
+    const fetchFn = vi.fn().mockImplementation(() => jsonResponse(photonPayload));
+    const client = new PhotonClient({ fetchFn, debounceMs: 300 });
+    const p1 = client.search("sen");
+    const p2 = client.search("sens");
+    const p3 = client.search("sensoji");
+    vi.advanceTimersByTime(400);
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(fetchFn.mock.calls[0]![0]).toContain("q=sensoji");
+    expect(r3).toHaveLength(1);
+    expect(r1).toEqual(r3);
+    expect(r2).toEqual(r3);
+  });
+
+  it("superseded searches reject together with the latest one when it fails", async () => {
+    const fetchFn = vi.fn().mockImplementation(() => new Response("", { status: 500 }));
+    const client = new PhotonClient({ fetchFn, debounceMs: 300 });
+    const p1 = client.search("sen").catch((e: unknown) => e);
+    const p2 = client.search("sensoji").catch((e: unknown) => e);
+    vi.advanceTimersByTime(400);
+    const [e1, e2] = await Promise.all([p1, p2]);
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(e1).toBeInstanceOf(Error);
+    expect(e2).toBe(e1);
+  });
 });

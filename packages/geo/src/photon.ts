@@ -112,24 +112,25 @@ export class PhotonClient {
     return this.enqueue(key, query, limit);
   }
 
-  /** Install/reset the debounce timer and register this query. */
-  private enqueue(key: string, query: string, limit: number): Promise<GeoResult[]> {
+  /**
+   * Install/reset the debounce timer and register this query. When the timer
+   * fires only the LATEST query of the burst is fetched (type-ahead: earlier
+   * keystrokes are superseded). Superseded searches settle with the latest
+   * query's outcome rather than rejecting with an AbortError, so a caller that
+   * doesn't guard against stale responses never surfaces a spurious error
+   * (SearchBox already ignores stale results via its own sequence counter).
+   */
+  private enqueue(key: string, _query: string, _limit: number): Promise<GeoResult[]> {
     return new Promise((resolve, reject) => {
       this.pending.push({ query: key, resolve, reject });
       if (this.timer) clearTimeout(this.timer);
       this.timer = setTimeout(() => {
         const batch = this.pending.splice(0);
         this.timer = null;
-        // Deduplicate identical queries within the batch.
-        const byKey = new Map<string, Promise<GeoResult[]>>();
-        for (const p of batch) {
-          let f = byKey.get(p.query);
-          if (!f) {
-            f = this.fetchNow(p.query);
-            byKey.set(p.query, f);
-          }
-          f.then(p.resolve, p.reject);
-        }
+        const latest = batch[batch.length - 1];
+        if (!latest) return;
+        const f = this.fetchNow(latest.query);
+        for (const p of batch) f.then(p.resolve, p.reject);
       }, this.debounceMs);
     });
   }
