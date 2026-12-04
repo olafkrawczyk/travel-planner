@@ -278,9 +278,13 @@ function getDayCoordinates(
   return coordinates;
 }
 
+/** Viewports that use the map + bottom-sheet layout (must match the
+ *  `.split-view` media query in styles/mobile.css). */
+const SHEET_LAYOUT_QUERY = "(max-width: 820px), (max-width: 1024px) and (orientation: portrait)";
+
 /** Padding for `fitBounds` calls that frame the active day or trip. */
 function fitBoundsPadding(containerEl: HTMLElement | null): maplibregl.PaddingOptions {
-  const isMobile = window.matchMedia("(max-width: 820px)").matches;
+  const isMobile = window.matchMedia(SHEET_LAYOUT_QUERY).matches;
   if (isMobile) {
     const bottom = Math.round((containerEl?.clientHeight ?? 0) * 0.48);
     return { top: 70, bottom: bottom || 200, left: 60, right: 60 };
@@ -564,6 +568,14 @@ function MapViewInner() {
         }
       }
       attributionEl.style.marginBottom = `${coverage + GAP}px`;
+      // Same lift for the zoom/compass stack (bottom-right) so it isn't
+      // hidden under the sheet — matters on tablets, where the buttons are
+      // used rather than pinch-zoom.
+      containerEl
+        .querySelectorAll<HTMLElement>(".maplibregl-ctrl-bottom-right > .maplibregl-ctrl")
+        .forEach((el, i, all) => {
+          if (i === all.length - 1) el.style.marginBottom = `${coverage + GAP}px`;
+        });
     };
     updateOffset();
     window.addEventListener("resize", updateOffset);

@@ -386,7 +386,10 @@
 }
 /* Custom attribution strip: ink-and-rule paper ground, no duplicate controls */
 .map-attribution {
-  max-width: 85%;
+  /* Leave room for the bottom-right zoom/compass stack (32px buttons +
+   * margins) so the strip wraps instead of sliding under it. */
+  max-width: calc(100% - 64px);
+  box-sizing: border-box;
   padding: 3px var(--space-2);
   background: color-mix(in srgb, var(--bg-surface) 90%, transparent);
   border: 1px solid var(--border);

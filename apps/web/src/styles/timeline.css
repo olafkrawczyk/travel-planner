@@ -27,6 +27,7 @@
 .day-section.drop-active { outline: 2px dashed var(--accent); }
 .day-header {
   display: flex;
+  flex-wrap: wrap; /* narrow panes: wrap action buttons instead of overflowing */
   align-items: center;
   gap: var(--space-2);
   color: var(--day-text);
@@ -36,7 +37,7 @@
   border-bottom: 1px solid var(--border);
 }
 .day-header h3 { margin: 0; display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-base); font-weight: 600; }
-.day-header .date { font-weight: 400; color: var(--text-muted); font-size: var(--text-sm); }
+.day-header .date { white-space: nowrap; font-weight: 400; color: var(--text-muted); font-size: var(--text-sm); }
 .day-header .icon-btn { background: var(--bg-surface); border-color: var(--border); }
 .day-header .icon-btn.active { background: var(--bg-surface-active); }
 .day-times {
