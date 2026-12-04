@@ -158,8 +158,17 @@ function defaultSettings(): Trip["settings"] {
   };
 }
 
+/** Today's LOCAL calendar date as YYYY-MM-DD (not `toISOString()`, which is
+ *  the UTC date and is off by one near local midnight outside UTC). Only the
+ *  "today" derivation is local — the date arithmetic below stays UTC-based,
+ *  consistent with `dateRange`. */
+export function localToday(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 function sampleDates(days: number, startDate?: string): string[] {
-  const start = startDate ?? new Date().toISOString().slice(0, 10);
+  const start = startDate ?? localToday();
   const s = new Date(`${start}T00:00:00Z`);
   return Array.from({ length: Math.max(1, days) }, (_, i) =>
     new Date(s.getTime() + i * 86_400_000).toISOString().slice(0, 10),

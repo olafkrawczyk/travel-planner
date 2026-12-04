@@ -286,13 +286,167 @@ function applyFlagsToSettings(trip: Trip, flags: Flags): void {
   trip.settings.detourFactor = flags.detourFactor;
 }
 
-export const useStore = create<StoreState>((set, get) => {
+/** The trip-settings-backed subset of `Flags`, read back from a trip — used
+ *  to keep the dev panel's `flags` in sync when undo/redo restores a trip
+ *  whose settings differ (bug #2). */
+function flagsFromSettings(trip: Trip): Partial<Flags> {
+  const s = trip.settings;
+  return {
+    solverStrategy: s.solverStrategy,
+    walkSpeedKmh: s.walkSpeedKmh,
+    walkMaxKm: s.walkMaxKm,
+    transitSpeedKmh: s.transitSpeedKmh,
+    transitOverheadMin: s.transitOverheadMin,
+    regionalSpeedKmh: s.regionalSpeedKmh,
+    regionalOverheadMin: s.regionalOverheadMin,
+    detourFactor: s.detourFactor,
+  };
+}
+
+/**
+ * Record a drag (`dragToDay` edit) on the trip itself as `Place.forceDayId`,
+ * so the drag is real trip state: undo/redo revert/restore it, it persists,
+ * and later full solves keep the place on the chosen day (the same mechanism
+ * the "couldn't fit" tray's force-insert uses). Skipped — leaving the recipe
+ * a no-op — whenever the solver's own `resolve` would treat the drag as a
+ * no-op anyway (locked source/target day, unknown day/place) or the place
+ * can't legally live on that day (a hotel, or an appointment on another day).
+ */
+function recordDrag(draft: Trip, placeId: string, dayId: string, itinerary: Itinerary | null): void {
+  const targetDay = draft.days.find((d) => d.id === dayId);
+  if (!targetDay || targetDay.locked) return;
+  const place = draft.places.find((p) => p.id === placeId);
+  if (!place || place.category === "hotel") return;
+  if (place.appointment && place.appointment.dayId !== dayId) return;
+  const sourceDayId = itinerary?.days.find((d) => d.stops.some((st) => st.placeId === placeId))?.dayId;
+  if (sourceDayId && draft.days.find((d) => d.id === sourceDayId)?.locked) return;
+  if (place.forceDayId !== dayId) place.forceDayId = dayId;
+}
+
+/**
+ * Toast queueing (P1 #5, reworked for bug #3): every state write that
+ * carries a non-null `toast` — `setToast`, any internal `set({ toast })`, or
+ * an external `useStore.setState({ toast })` — also appends a `ToastEntry`
+ * to `toasts`, *in the same write*. This used to be a subscription that only
+ * fired when `toast` changed value; since nothing ever resets `toast`, an
+ * identical repeat message (a second "Link copied", the same validation
+ * error twice) was silently dropped. `toast` itself still holds the last
+ * message, exactly as before, for any reader/test that inspects it. Errors
+ * are classified by message content and persist until dismissed; everything
+ * else is "info" and auto-dismisses (see ToastStack).
+ */
+let toastSeq = 0;
+function classifyToast(message: string): "info" | "error" {
+  // "another tab" (release audit item 3): a cross-tab write-conflict notice
+  // is important enough to persist until dismissed, same as any other error
+  // here — a user mid-edit is unlikely to be staring at the toast stack
+  // during its 4s auto-dismiss window.
+  return /\b(fail(ed)?|error|could not|invalid|unavailable|another tab)\b/i.test(message)
+    ? "error"
+    : "info";
+}
+
+export const useStore = create<StoreState>((rawSet, get, api) => {
+  const set = ((partial: unknown, replace?: boolean) => {
+    const resolved = (typeof partial === "function" ? (partial as (s: StoreState) => unknown)(get()) : partial) as
+      | Partial<StoreState>
+      | undefined;
+    if (resolved && typeof resolved.toast === "string" && resolved.toast) {
+      const entry: ToastEntry = { id: ++toastSeq, message: resolved.toast, kind: classifyToast(resolved.toast) };
+      const base = resolved.toasts ?? get().toasts;
+      (rawSet as (p: unknown, r?: boolean) => void)({ ...resolved, toasts: [...base, entry] }, replace);
+      return;
+    }
+    (rawSet as (p: unknown, r?: boolean) => void)(resolved, replace);
+  }) as typeof rawSet;
+  // Route external `useStore.setState(...)` through the same queueing.
+  api.setState = set;
+
+  /**
+   * Live edits (`LIVE_EDITS`) that arrived while a worker solve for the
+   * current `resolveCounter` call was still running (bug #4). Running them
+   * immediately would resolve against the stale `itinerary` (the in-flight
+   * result hasn't landed) AND supersede that in-flight solve — losing the
+   * earlier edit. Instead they wait here and are applied one at a time, each
+   * against the latest result, as soon as the worker is free.
+   */
+  let liveQueue: Edit[] = [];
+
+  /** Bookkeeping for the current solve call (bug #4/#5). */
+  interface ActiveSolve {
+    call: number;
+    trip: Trip;
+    edit: Edit;
+    /** Whether this solve should trigger base suggestions on its final result. */
+    suggest: boolean;
+    /** A worker solve/resolve for this call is running right now. */
+    workerBusy: boolean;
+    /** The background OSRM fetch → re-solve may still replace the result. */
+    apiPending: boolean;
+    /** The initial (estimate) solve has landed. */
+    estimateDone: boolean;
+  }
+  let active: ActiveSolve | null = null;
+
+  /** Invalidate every in-flight solve and drop queued live edits. */
+  function invalidateSolves(): void {
+    resolveCounter++;
+    liveQueue = [];
+    active = null;
+  }
+
+  /** Start the next queued live edit, if any. Returns whether one started. */
+  function drainLiveQueue(): boolean {
+    const next = liveQueue.shift();
+    if (!next) return false;
+    // A deferred edit landed meanwhile → an incremental resolve would be
+    // based on an itinerary that predates it; a full solve covers it all
+    // (and clears the rest of the queue, since the trip already records
+    // every queued drag/force-insert).
+    requestSolve(get().dirty ? { type: "full" } : next);
+    return true;
+  }
+
+  /** The current call's FINAL result is in: clear `solving`, run suggestions once. */
+  function finishSolve(a: ActiveSolve, final: Itinerary): void {
+    set({ solving: false });
+    if (!a.suggest) return;
+    solverClient
+      .evaluateBaseSuggestions(a.call, a.trip, final, { seed: 42, budgetMs: 100 })
+      .then((suggestions) => {
+        if (a.call === resolveCounter) set({ suggestedBases: suggestions });
+      })
+      .catch((e) => {
+        bridgeLog("main: evaluateBaseSuggestions error", { error: String(e) });
+      });
+  }
+
+  /** The OSRM phase for `call` ended without a re-solve (disabled, bailed, failed). */
+  function apiPhaseEnded(call: number): void {
+    const a = active;
+    if (!a || a.call !== call || call !== resolveCounter) return;
+    a.apiPending = false;
+    if (a.estimateDone && !a.workerBusy) {
+      const it = get().itinerary;
+      if (it) finishSolve(a, it);
+      else set({ solving: false });
+    }
+  }
   /** A failed solve invocation must clear the indicator and surface an error — never hang. */
   function failSolve(call: number, e: unknown): void {
     if (call !== resolveCounter) return; // superseded by a newer solve
     const message = e instanceof Error ? e.message : String(e);
     bridgeLog("main: solve failed", { error: message });
-    set({ solving: false, toast: `Solve failed: ${message}` });
+    // Queued live edits never got solved: they're recorded on the trip, so
+    // flag it stale for the next Regenerate rather than dropping them.
+    const dropped = liveQueue.length;
+    liveQueue = [];
+    if (active?.call === call) active = null;
+    set((s) => ({
+      solving: false,
+      toast: `Solve failed: ${message}`,
+      ...(dropped > 0 ? { dirty: true, pendingChanges: s.pendingChanges + dropped } : {}),
+    }));
   }
 
   /**
@@ -303,12 +457,12 @@ export const useStore = create<StoreState>((set, get) => {
   async function fetchApiMatrixThenReSolve(call: number, trip: Trip): Promise<void> {
     const { flags } = get();
     const baseUrl = flags.osrmBaseUrl.trim();
-    if (!baseUrl) return; // disabled → heuristic only, silently
+    if (!baseUrl) return apiPhaseEnded(call); // disabled → heuristic only, silently
     const coords = apiMatrixCoords(trip);
-    if (!coords) return; // some node has no usable coordinates → heuristic only
+    if (!coords) return apiPhaseEnded(call); // some node has no usable coordinates → heuristic only
     if (coords.length > flags.osrmMaxNodes) {
       if (call === resolveCounter) set({ toast: "Routing API unavailable — times are estimates" });
-      return;
+      return apiPhaseEnded(call);
     }
     try {
       let durations: number[][];
@@ -323,12 +477,21 @@ export const useStore = create<StoreState>((set, get) => {
         void matrixCache.put({ key, durations, fetchedAt: new Date().toISOString() });
       }
       if (call !== resolveCounter) return; // superseded by a newer solve/edit
+      const a = active;
+      if (!a || a.call !== call) return;
+      // The re-solve runs on the worker: queue live edits behind it (bug #4).
+      a.workerBusy = true;
       set({ solving: true });
       const onProgress = (partial: Itinerary) => {
         if (call === resolveCounter) set({ itinerary: partial });
       };
       const onDone = (final: Itinerary) => {
-        if (call === resolveCounter) set({ itinerary: final, solving: false });
+        if (call !== resolveCounter) return;
+        a.workerBusy = false;
+        a.apiPending = false;
+        set({ itinerary: final });
+        if (drainLiveQueue()) return;
+        finishSolve(a, final);
       };
       await solverClient
         .solve(trip, { seed: 42, budgetMs: get().flags.initialBudgetMs, apiMatrix: durations, apiProfile: profile }, onProgress, onDone)
@@ -336,6 +499,7 @@ export const useStore = create<StoreState>((set, get) => {
     } catch (e) {
       bridgeLog("main: OSRM matrix unavailable", { error: String(e) });
       if (call === resolveCounter) set({ toast: "Routing API unavailable — times are estimates" });
+      apiPhaseEnded(call);
     }
   }
 
@@ -353,25 +517,48 @@ export const useStore = create<StoreState>((set, get) => {
 
   /** Kick off a solve for the current trip in the worker. */
   function requestSolve(edit: Edit): void {
-    let { currentTrip, itinerary, flags } = get();
-    if (!currentTrip) return;
+    if (!get().currentTrip) return;
+
+    // Bug #4: a live (incremental) edit while a worker solve for the current
+    // call is still running waits for that result instead of resolving
+    // against the stale itinerary and superseding it. A full solve covers
+    // the trip as it stands (queued drags are already recorded on it via
+    // `forceDayId`), so it supersedes immediately and clears the queue.
+    if (edit.type !== "full" && active && active.call === resolveCounter && active.workerBusy && get().itinerary) {
+      liveQueue.push(edit);
+      return;
+    }
+    if (edit.type === "full") liveQueue = [];
 
     // Auto-derive missing `Place.region` values only for clusterFirst trips
     // — routeFirst never reads `region`, so running this unconditionally
     // relabelled unrelated places on every solve (including every drag) for
     // no visible effect. Routed through `mutateTrip` (default "full" edit,
     // not a LIVE_EDIT) so this is a normal undoable step — pushed onto the
-    // undo stack and persisted like any other edit — instead of the bare
-    // `set()`+`persist()` this used to be, which was invisible to undo and
-    // fired unconditionally. `mutateTrip` no-ops (no undo entry, no persist)
-    // when `applyAutoCluster` doesn't actually change anything.
-    if (currentTrip.settings.solverStrategy === "clusterFirst") {
+    // undo stack and persisted like any other edit. `mutateTrip` no-ops (no
+    // undo entry, no persist, redo kept) when `applyAutoCluster` doesn't
+    // actually change anything.
+    if (get().currentTrip!.settings.solverStrategy === "clusterFirst") {
       get().mutateTrip(applyAutoCluster);
-      currentTrip = get().currentTrip!;
     }
+    const { currentTrip, itinerary, flags } = get();
+    if (!currentTrip) return;
 
     const call = ++resolveCounter;
     solverClient.cancelShadowSolves(call);
+    const isFull = edit.type === "full" || !itinerary;
+    const a: ActiveSolve = {
+      call,
+      trip: currentTrip,
+      edit,
+      // Background shadow solves for base recommendations on full solves only.
+      suggest: isFull,
+      workerBusy: true,
+      // Bug #5: the estimate is only final when no OSRM re-solve will follow.
+      apiPending: isFull && flags.osrmBaseUrl.trim() !== "",
+      estimateDone: false,
+    };
+    active = a;
     // This solve covers the trip as it stands right now, so any edits
     // pending before it are no longer "not yet planned".
     set({ solving: true, dirty: false, pendingChanges: 0, suggestedBases: [] });
@@ -380,27 +567,19 @@ export const useStore = create<StoreState>((set, get) => {
       if (call === resolveCounter) set({ itinerary: partial });
     };
     const onDone = (final: Itinerary) => {
-      if (call === resolveCounter) {
-        set({ itinerary: final, solving: false });
-        // Background shadow solves for base recommendations on full Regenerate
-        if (edit.type === "full" || !itinerary) {
-          solverClient
-            .evaluateBaseSuggestions(call, currentTrip, final, {
-              seed: 42,
-              budgetMs: 100,
-            })
-            .then((suggestions) => {
-              if (call === resolveCounter) {
-                set({ suggestedBases: suggestions });
-              }
-            })
-            .catch((e) => {
-              bridgeLog("main: evaluateBaseSuggestions error", { error: String(e) });
-            });
-        }
-      }
+      if (call !== resolveCounter) return;
+      a.workerBusy = false;
+      a.estimateDone = true;
+      set({ itinerary: final });
+      // Queued live edits go next (they supersede a pending OSRM re-solve,
+      // exactly as a fresh edit would).
+      if (drainLiveQueue()) return;
+      // Bug #5: an OSRM re-solve is still coming — this is only the
+      // estimate, so keep `solving` and hold suggestions for the final one.
+      if (a.apiPending) return;
+      finishSolve(a, final);
     };
-    if (edit.type === "full" || !itinerary) {
+    if (isFull) {
       solverClient
         .solve(currentTrip, { seed: 42, budgetMs: flags.initialBudgetMs }, onProgress, onDone)
         .catch((e) => failSolve(call, e));
@@ -573,10 +752,12 @@ export const useStore = create<StoreState>((set, get) => {
         future: [],
         dirty: false,
         pendingChanges: 0,
-        toast:
-          baseCoords
-            ? s.toast
-            : "Could not geocode the starting city — please set the base location manually.",
+        // Only write `toast` when there's something new to say: every write
+        // of a non-null toast queues a visible entry (bug #3), so re-writing
+        // the previous message here would re-show it.
+        ...(baseCoords
+          ? {}
+          : { toast: "Could not geocode the starting city — please set the base location manually." }),
       }));
       requestSolve({ type: "full" });
     },
@@ -631,7 +812,7 @@ export const useStore = create<StoreState>((set, get) => {
     },
 
     closeTrip() {
-      resolveCounter++; // invalidate in-flight solves
+      invalidateSolves(); // invalidate in-flight solves + queued live edits
       solverClient.cancelShadowSolves();
       set({
         currentTrip: null,
@@ -657,12 +838,10 @@ export const useStore = create<StoreState>((set, get) => {
         set({ toast: `Delete failed — the trip has not been removed (${message}).` });
         return;
       }
-      set((s) => ({
-        trips: s.trips.filter((t) => t.id !== id),
-        currentTrip: s.currentTrip?.id === id ? null : s.currentTrip,
-        currentTripRev: s.currentTrip?.id === id ? null : s.currentTripRev,
-        itinerary: s.currentTrip?.id === id ? null : s.itinerary,
-      }));
+      // Deleting the open trip is closing it too: same reset as closeTrip()
+      // (invalidates in-flight solves, clears undo/redo, solving, suggestions).
+      if (get().currentTrip?.id === id) get().closeTrip();
+      set((s) => ({ trips: s.trips.filter((t) => t.id !== id) }));
     },
 
     async exportTripJson(id) {
@@ -703,11 +882,31 @@ export const useStore = create<StoreState>((set, get) => {
     mutateTrip(recipe, edit = { type: "full" }) {
       const { currentTrip } = get();
       if (!currentTrip) return;
-      const next = produce(currentTrip, (draft) => {
-        recipe(draft);
+      const e = edit as Edit;
+      // A drag's own recipe is empty (see Timeline) — record the drag on the
+      // trip (`forceDayId`) so it's real, undoable, persisted state.
+      const fullRecipe =
+        e.type === "dragToDay"
+          ? (draft: Trip) => {
+              recipe(draft);
+              recordDrag(draft, e.placeId, e.dayId, get().itinerary);
+            }
+          : recipe;
+      // Bug #1: detect a no-op BEFORE stamping `updatedAt` — stamping inside
+      // the recipe meant every call "changed" the trip, so no-ops (e.g.
+      // `applyAutoCluster` on every clusterFirst solve) pushed undo entries
+      // and wiped redo.
+      const changed = produce(currentTrip, fullRecipe);
+      if (changed === currentTrip) {
+        // Nothing to record/persist; a live edit still gets its solve (the
+        // solver decides what, if anything, it does — e.g. a re-try of a
+        // force-insert that's already recorded).
+        if (LIVE_EDITS.has(e.type)) requestSolve(get().dirty ? { type: "full" } : e);
+        return;
+      }
+      const next = produce(changed, (draft) => {
         draft.updatedAt = new Date().toISOString();
       });
-      if (next === currentTrip) return;
       set((s) => ({
         past: [...s.past.slice(-49), currentTrip],
         future: [],
@@ -717,7 +916,6 @@ export const useStore = create<StoreState>((set, get) => {
           : [next, ...s.trips],
       }));
       void persist(next);
-      const e = edit as Edit;
       if (LIVE_EDITS.has(e.type)) {
         // The itinerary already reflects everything up to this point unless
         // the trip is dirty — in which case an incremental resolve would run
@@ -733,8 +931,9 @@ export const useStore = create<StoreState>((set, get) => {
       const { past, currentTrip } = get();
       if (past.length === 0 || !currentTrip) return;
       const previous = past[past.length - 1]!;
-      resolveCounter++; // invalidate any in-flight solve for the state we're leaving
+      invalidateSolves(); // invalidate any in-flight solve for the state we're leaving
       set((s) => ({
+        flags: { ...s.flags, ...flagsFromSettings(previous) },
         past: s.past.slice(0, -1),
         future: [...s.future, currentTrip],
         currentTrip: previous,
@@ -753,8 +952,9 @@ export const useStore = create<StoreState>((set, get) => {
       const { future, currentTrip } = get();
       if (future.length === 0 || !currentTrip) return;
       const next = future[future.length - 1]!;
-      resolveCounter++; // invalidate any in-flight solve for the state we're leaving
+      invalidateSolves(); // invalidate any in-flight solve for the state we're leaving
       set((s) => ({
+        flags: { ...s.flags, ...flagsFromSettings(next) },
         future: s.future.slice(0, -1),
         past: [...s.past, currentTrip],
         currentTrip: next,
@@ -995,20 +1195,10 @@ export const useStore = create<StoreState>((set, get) => {
     updateFlags(partial) {
       const flags = { ...get().flags, ...partial };
       set({ flags });
-      // Heuristic constants live in trip settings — apply to the current trip.
-      const { currentTrip } = get();
-      if (!currentTrip) return;
-      const next = produce(currentTrip, (draft) => {
-        applyFlagsToSettings(draft, flags);
-        draft.updatedAt = new Date().toISOString();
-      });
-      set((s) => ({
-        past: [...s.past.slice(-49), currentTrip],
-        currentTrip: next,
-        dirty: true,
-        pendingChanges: s.pendingChanges + 1,
-      }));
-      void persist(next);
+      // Heuristic constants live in trip settings — apply to the current trip
+      // as a normal undoable edit (bug #2): clears redo, updates `trips`,
+      // persists, marks dirty — and is a no-op when no setting changed.
+      get().mutateTrip((draft) => applyFlagsToSettings(draft, flags));
     },
 
     toggleDevPanel(open) {
@@ -1023,35 +1213,6 @@ export const useStore = create<StoreState>((set, get) => {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
     },
   };
-});
-
-/**
- * P1 #5 (additive, self-contained): every existing `toast` write above —
- * whether through `setToast` or a direct `set({ toast: ... })` in solve/save
- * error paths — remains untouched, including by this subscription: `toast`
- * itself is left exactly as every existing call site (and every existing
- * store test asserting on it directly) already expects. This subscription
- * only *also* appends a queued `ToastEntry` to `toasts` whenever `toast`
- * changes to a new non-null value, so multiple messages (e.g. a save failure
- * followed by a solve failure) can be shown and dismissed independently
- * instead of one clobbering the other. Errors are classified by message
- * content and persist until dismissed; everything else is "info" and
- * auto-dismisses (see ToastStack).
- */
-let toastSeq = 0;
-function classifyToast(message: string): "info" | "error" {
-  // "another tab" (release audit item 3): a cross-tab write-conflict notice
-  // is important enough to persist until dismissed, same as any other error
-  // here — a user mid-edit is unlikely to be staring at the toast stack
-  // during its 4s auto-dismiss window.
-  return /\b(fail(ed)?|error|could not|invalid|unavailable|another tab)\b/i.test(message)
-    ? "error"
-    : "info";
-}
-useStore.subscribe((state, prev) => {
-  if (!state.toast || state.toast === prev.toast) return;
-  const entry: ToastEntry = { id: ++toastSeq, message: state.toast, kind: classifyToast(state.toast) };
-  useStore.setState((s) => ({ toasts: [...s.toasts, entry] }));
 });
 
 /** Convenience: parse an appointment time field, clamping to a default. */

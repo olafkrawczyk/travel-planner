@@ -57,9 +57,17 @@ export function applyAutoCluster(draft: Trip): void {
   const capacity = Math.ceil((unassigned.length / k) * 1.5);
   const assignments = kMeans(unassigned, k, { capacity });
 
-  // Name clusters starting from 1 (District 1, District 2, etc. to avoid clash with old "Cluster X")
+  // Name clusters "District N" (avoids clashing with old "Cluster X"
+  // names), numbering after the highest "District N" already in use so a
+  // new cluster never merges into an unrelated existing region of the same
+  // name. With no existing districts this starts at District 1 as before.
+  let offset = 0;
+  for (const name of existingRegions.keys()) {
+    const m = /^District (\d+)$/.exec(name);
+    if (m) offset = Math.max(offset, Number(m[1]));
+  }
   for (let i = 0; i < unassigned.length; i++) {
-    unassigned[i]!.region = `District ${assignments[i]! + 1}`;
+    unassigned[i]!.region = `District ${offset + assignments[i]! + 1}`;
   }
 }
 

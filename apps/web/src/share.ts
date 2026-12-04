@@ -220,7 +220,9 @@ export function downloadJson(json: string, filename: string): void {
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  // Revoking synchronously right after click() can cancel the download in
+  // some browsers (the navigation it triggers is async) — defer it.
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /**

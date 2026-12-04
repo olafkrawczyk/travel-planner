@@ -129,3 +129,32 @@ describe("share-URL path and the trip-length cap (item 3)", () => {
     expect(() => parseTrip(JSON.parse(decoded))).toThrow(/Trip too long/);
   });
 });
+
+describe("downloadJson", () => {
+  it("defers revoking the object URL until after the click has been dispatched", async () => {
+    const { vi } = await import("vitest");
+    const { downloadJson } = await import("./share");
+    vi.useFakeTimers();
+    const revoke = vi.fn();
+    const click = vi.fn();
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:fake");
+    URL.revokeObjectURL = revoke;
+    const g = globalThis as { document?: unknown };
+    const origDoc = g.document;
+    g.document = { createElement: () => ({ click, href: "", download: "" }) };
+    try {
+      downloadJson("{}", "t.json");
+      expect(click).toHaveBeenCalledTimes(1);
+      expect(revoke).not.toHaveBeenCalled();
+      vi.runAllTimers();
+      expect(revoke).toHaveBeenCalledWith("blob:fake");
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      g.document = origDoc;
+      vi.useRealTimers();
+    }
+  });
+});

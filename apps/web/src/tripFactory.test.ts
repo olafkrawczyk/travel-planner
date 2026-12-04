@@ -180,3 +180,23 @@ describe("tokyoGrandSample", () => {
     expect(stays[1]).toMatchObject({ checkInDayIdx: 6, nights: 6 });
   });
 });
+
+describe("sampleTrip default start date", () => {
+  it("defaults to the LOCAL calendar date, not the UTC one", async () => {
+    const { vi } = await import("vitest");
+    vi.useFakeTimers();
+    // Local-time constructors: near local midnight the UTC date differs from
+    // the local one in any non-UTC timezone (run with e.g. TZ=Asia/Tokyo or
+    // TZ=America/Los_Angeles to exercise both directions).
+    vi.setSystemTime(new Date(2026, 3, 1, 23, 30));
+    try {
+      const trip = sampleTrip({ name: "S", city: "X", days: 1, hotel: { name: "H", lat: 1, lng: 2 }, places: [] });
+      expect(trip.days[0]!.date).toBe("2026-04-01");
+      vi.setSystemTime(new Date(2026, 3, 2, 0, 30));
+      const trip2 = sampleTrip({ name: "S", city: "X", days: 1, hotel: { name: "H", lat: 1, lng: 2 }, places: [] });
+      expect(trip2.days[0]!.date).toBe("2026-04-02");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

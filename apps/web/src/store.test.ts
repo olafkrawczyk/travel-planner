@@ -449,11 +449,9 @@ describe("deferred solving (dirty / pendingChanges / regenerate)", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    // mutateTrip's own no-op guard compares the produced trip by reference;
-    // an empty recipe (dragToDay's) only changes `updatedAt`, so the clock
-    // must tick between creating the trip and mutating it or the two
-    // timestamps can land in the same millisecond and immer returns the
-    // trip unchanged, masking the solve call these tests assert on.
+    // Drop any solve left "in flight" by an earlier test (the mocked worker
+    // never settles) so live edits here aren't queued behind it.
+    useStore.getState().closeTrip();
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-04-01T00:00:00.000Z"));
   });
@@ -462,7 +460,8 @@ describe("deferred solving (dirty / pendingChanges / regenerate)", () => {
     vi.useRealTimers();
   });
 
-  /** Advance the fake clock so the next mutateTrip's `updatedAt` differs. */
+  /** Advance the fake clock (kept from when mutateTrip's no-op guard
+   *  depended on `updatedAt` differing; harmless now). */
   function tick() {
     vi.setSystemTime(new Date(Date.now() + 1000));
   }
@@ -489,7 +488,7 @@ describe("deferred solving (dirty / pendingChanges / regenerate)", () => {
 
   it("a dragToDay edit solves immediately (incremental resolve) when not dirty", () => {
     const trip = tokyoHakoneTrip();
-    const placeId = trip.places[0]!.id;
+    const placeId = trip.places.find((p) => p.category !== "hotel")!.id;
     const dayId = trip.days[0]!.id;
     useStore.setState({
       currentTrip: trip,
@@ -509,7 +508,7 @@ describe("deferred solving (dirty / pendingChanges / regenerate)", () => {
 
   it("a dragToDay edit while already dirty does a FULL solve (not resolve) and clears dirty", () => {
     const trip = tokyoHakoneTrip();
-    const placeId = trip.places[0]!.id;
+    const placeId = trip.places.find((p) => p.category !== "hotel")!.id;
     const dayId = trip.days[0]!.id;
     useStore.setState({
       currentTrip: trip,
@@ -1131,5 +1130,341 @@ describe("importTripJson (fresh-id copy + dedupe + over-cap rejection)", () => {
     const err = useStore.getState().importError;
     expect(err).toContain("Trip too long");
     expect(err).not.toMatch(/"code":|"path":/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Regression tests for the store bug-hunt fixes (#1–#6).
+// ---------------------------------------------------------------------------
+
+function tokyoHakone() {
+  return multiHotelSampleTrip(tokyoHakoneSample, "2026-04-01");
+}
+function nonHotels(trip: ReturnType<typeof tokyoHakone>) {
+  return trip.places.filter((p) => p.category !== "hotel");
+}
+function resetForTrip(trip: ReturnType<typeof tokyoHakone>, extra: Partial<ReturnType<typeof useStore.getState>> = {}) {
+  useStore.getState().closeTrip(); // drop solves left in flight by earlier tests
+  useStore.setState({
+    currentTrip: trip,
+    trips: [trip],
+    itinerary: emptyItinerary,
+    past: [],
+    future: [],
+    dirty: false,
+    pendingChanges: 0,
+    solving: false,
+    suggestedBases: [],
+    toast: null,
+    toasts: [],
+    repo: new LocalRepository(),
+    ...extra,
+  });
+}
+type DoneCb = (it: Itinerary) => void;
+/** Make the next N solverClient[method] calls capture their onDone instead of hanging silently. */
+function captureCalls(method: "solve" | "resolve") {
+  const calls: { args: unknown[]; onDone: DoneCb }[] = [];
+  vi.mocked(solverClient[method]).mockImplementation(((...args: unknown[]) => {
+    calls.push({ args, onDone: args[args.length - 1] as DoneCb });
+    return new Promise(() => {});
+  }) as never);
+  return calls;
+}
+const itin = (score: number): Itinerary => ({ ...emptyItinerary, stats: { ...emptyItinerary.stats, score } });
+
+describe("bug #1: mutateTrip no-op detection + drags recorded on the trip", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(solverClient.solve).mockImplementation(() => new Promise(() => {}));
+    vi.mocked(solverClient.resolve).mockImplementation(() => new Promise(() => {}));
+  });
+
+  it("a no-op recipe pushes no undo entry, keeps redo, and does not mark dirty", () => {
+    const trip = tokyoHakone();
+    resetForTrip(trip);
+    useStore.getState().mutateTrip((d) => {
+      d.name = "renamed";
+    });
+    useStore.getState().undo();
+    useStore.setState({ dirty: false, pendingChanges: 0 });
+    expect(useStore.getState().future).toHaveLength(1);
+    const before = useStore.getState().currentTrip;
+    useStore.getState().mutateTrip(() => {});
+    const s = useStore.getState();
+    expect(s.currentTrip).toBe(before);
+    expect(s.past).toHaveLength(0);
+    expect(s.future).toHaveLength(1);
+    expect(s.dirty).toBe(false);
+  });
+
+  it("regenerate on a clusterFirst trip whose regions are all set does not wipe redo", () => {
+    const trip = tokyoHakone();
+    trip.settings.solverStrategy = "clusterFirst";
+    for (const p of nonHotels(trip)) p.region = "R";
+    resetForTrip(trip);
+    useStore.getState().mutateTrip((d) => {
+      d.name = "renamed";
+    });
+    useStore.getState().undo();
+    useStore.getState().regenerate();
+    const s = useStore.getState();
+    expect(s.future).toHaveLength(1);
+    expect(s.past).toHaveLength(0);
+  });
+
+  it("a real change still stamps updatedAt", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-04-01T00:00:00.000Z"));
+      const trip = tokyoHakone();
+      resetForTrip(trip);
+      vi.setSystemTime(new Date("2026-04-02T00:00:00.000Z"));
+      useStore.getState().mutateTrip((d) => {
+        d.name = "x";
+      });
+      expect(useStore.getState().currentTrip!.updatedAt).toBe("2026-04-02T00:00:00.000Z");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a drag records forceDayId on the place, so undo/redo actually revert/restore it", () => {
+    const trip = tokyoHakone();
+    const place = nonHotels(trip)[0]!;
+    const dayId = trip.days[2]!.id;
+    resetForTrip(trip);
+    useStore.getState().mutateTrip(() => {}, { type: "dragToDay", placeId: place.id, dayId });
+    const find = () => useStore.getState().currentTrip!.places.find((p) => p.id === place.id)!;
+    expect(find().forceDayId).toBe(dayId);
+    expect(useStore.getState().past).toHaveLength(1);
+    expect(solverClient.resolve).toHaveBeenCalledTimes(1);
+    useStore.getState().undo();
+    expect(find().forceDayId).toBeUndefined();
+    useStore.getState().redo();
+    expect(find().forceDayId).toBe(dayId);
+  });
+
+  it("a drag onto a locked day records nothing and pushes no undo entry", () => {
+    const trip = tokyoHakone();
+    trip.days[1]!.locked = true;
+    const place = nonHotels(trip)[0]!;
+    resetForTrip(trip);
+    useStore.getState().mutateTrip(() => {}, { type: "dragToDay", placeId: place.id, dayId: trip.days[1]!.id });
+    expect(useStore.getState().currentTrip).toBe(trip);
+    expect(useStore.getState().past).toHaveLength(0);
+  });
+});
+
+describe("bug #2: updateFlags routes through mutateTrip", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("clears redo, updates trips[], and undo/redo keep `flags` in sync with the trip", () => {
+    const trip = tokyoHakone();
+    resetForTrip(trip);
+    const origWalk = useStore.getState().flags.walkSpeedKmh;
+    useStore.getState().mutateTrip((d) => {
+      d.name = "n1";
+    });
+    useStore.getState().undo();
+    expect(useStore.getState().future).toHaveLength(1);
+
+    useStore.getState().updateFlags({ walkSpeedKmh: 9 });
+    let s = useStore.getState();
+    expect(s.future).toHaveLength(0);
+    expect(s.currentTrip!.settings.walkSpeedKmh).toBe(9);
+    expect(s.trips.find((t) => t.id === trip.id)!.settings.walkSpeedKmh).toBe(9);
+    expect(s.flags.walkSpeedKmh).toBe(9);
+    expect(s.dirty).toBe(true);
+
+    useStore.getState().undo();
+    s = useStore.getState();
+    expect(s.currentTrip!.settings.walkSpeedKmh).toBe(origWalk);
+    expect(s.flags.walkSpeedKmh).toBe(origWalk);
+
+    useStore.getState().redo();
+    s = useStore.getState();
+    expect(s.currentTrip!.settings.walkSpeedKmh).toBe(9);
+    expect(s.flags.walkSpeedKmh).toBe(9);
+    useStore.getState().updateFlags({ walkSpeedKmh: origWalk });
+  });
+
+  it("a flag change that doesn't touch trip settings pushes no undo entry", () => {
+    const trip = tokyoHakone();
+    resetForTrip(trip);
+    useStore.getState().updateFlags({ autoFetchOpeningHours: !useStore.getState().flags.autoFetchOpeningHours });
+    expect(useStore.getState().past).toHaveLength(0);
+    expect(useStore.getState().currentTrip).toBe(trip);
+    useStore.getState().updateFlags({ autoFetchOpeningHours: !useStore.getState().flags.autoFetchOpeningHours });
+  });
+});
+
+describe("bug #3: every toast write is queued, including identical repeats", () => {
+  it("setToast with the same message twice queues two entries", () => {
+    useStore.setState({ toast: null, toasts: [] });
+    useStore.getState().setToast("Link copied");
+    useStore.getState().dismissToast(useStore.getState().toasts.at(-1)!.id);
+    useStore.getState().setToast("Link copied");
+    expect(useStore.getState().toasts.map((t) => t.message)).toEqual(["Link copied"]);
+  });
+
+  it("direct set({ toast }) paths (e.g. a repeated setStays validation error) queue every time", () => {
+    const trip = tokyoHakone();
+    resetForTrip(trip);
+    const hotel = trip.places.find((p) => p.category === "hotel")!;
+    const bad: Stay[] = [{ hotelId: hotel.id, checkInDayIdx: 1, nights: 4 }];
+    useStore.getState().setStays(bad);
+    useStore.getState().setStays(bad);
+    const msgs = useStore.getState().toasts.map((t) => t.message);
+    expect(msgs).toHaveLength(2);
+    expect(msgs[0]).toBe(msgs[1]);
+  });
+});
+
+describe("bug #4: live edits arriving while a solve is in flight are queued, not lost", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("two drags back to back: the second resolves against the first's result", () => {
+    const resolves = captureCalls("resolve");
+    const trip = tokyoHakone();
+    const [a, b] = nonHotels(trip);
+    resetForTrip(trip);
+    useStore.getState().mutateTrip(() => {}, { type: "dragToDay", placeId: a!.id, dayId: trip.days[1]!.id });
+    useStore.getState().mutateTrip(() => {}, { type: "dragToDay", placeId: b!.id, dayId: trip.days[0]!.id });
+    // Both drags are recorded on the trip immediately…
+    const cur = useStore.getState().currentTrip!;
+    expect(cur.places.find((p) => p.id === a!.id)!.forceDayId).toBe(trip.days[1]!.id);
+    expect(cur.places.find((p) => p.id === b!.id)!.forceDayId).toBe(trip.days[0]!.id);
+    // …but only the first resolve is in flight; the second waits for it.
+    expect(resolves).toHaveLength(1);
+    expect(useStore.getState().solving).toBe(true);
+
+    const first = itin(1);
+    resolves[0]!.onDone(first);
+    expect(useStore.getState().itinerary).toBe(first);
+    expect(resolves).toHaveLength(2);
+    expect(resolves[1]!.args[1]).toBe(first); // based on the first drag's result
+    expect((resolves[1]!.args[2] as { placeId: string }).placeId).toBe(b!.id);
+    // The second resolve is based on the trip holding BOTH drags.
+    const secondTrip = resolves[1]!.args[0] as typeof trip;
+    expect(secondTrip.places.find((p) => p.id === a!.id)!.forceDayId).toBe(trip.days[1]!.id);
+    expect(useStore.getState().solving).toBe(true);
+
+    const second = itin(2);
+    resolves[1]!.onDone(second);
+    expect(useStore.getState().itinerary).toBe(second);
+    expect(useStore.getState().solving).toBe(false);
+  });
+
+  it("undo drops queued live edits (they belong to the state being left)", () => {
+    const resolves = captureCalls("resolve");
+    const trip = tokyoHakone();
+    const [a, b] = nonHotels(trip);
+    resetForTrip(trip);
+    useStore.getState().mutateTrip(() => {}, { type: "dragToDay", placeId: a!.id, dayId: trip.days[1]!.id });
+    useStore.getState().mutateTrip(() => {}, { type: "dragToDay", placeId: b!.id, dayId: trip.days[0]!.id });
+    useStore.getState().undo();
+    resolves[0]!.onDone(itin(1)); // superseded — ignored
+    expect(resolves).toHaveLength(1);
+  });
+});
+
+describe("bug #5: estimate solve + OSRM re-solve", () => {
+  const origFetch = globalThis.fetch;
+  beforeEach(() => vi.clearAllMocks());
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+    useStore.getState().updateFlags({ osrmBaseUrl: "" });
+  });
+
+  it("keeps solving=true until the API re-solve lands and evaluates base suggestions once, on the final result", async () => {
+    const solves = captureCalls("solve");
+    const trip = tokyoHakone();
+    resetForTrip(trip, { itinerary: null });
+    useStore.setState((s) => ({ flags: { ...s.flags, osrmBaseUrl: "https://osrm.test" } }));
+    const n = trip.places.length;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    globalThis.fetch = vi.fn(async () => {
+      await gate;
+      return new Response(
+        JSON.stringify({ code: "Ok", durations: Array.from({ length: n }, () => Array.from({ length: n }, () => 60)) }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as never;
+
+    useStore.getState().regenerate();
+    expect(solves).toHaveLength(1);
+    const estimate = itin(1);
+    solves[0]!.onDone(estimate);
+    expect(useStore.getState().itinerary).toBe(estimate);
+    expect(useStore.getState().solving).toBe(true); // API re-solve still pending
+    expect(solverClient.evaluateBaseSuggestions).not.toHaveBeenCalled();
+
+    release();
+    await vi.waitFor(() => expect(solves).toHaveLength(2));
+    expect(useStore.getState().solving).toBe(true);
+    const final = itin(2);
+    solves[1]!.onDone(final);
+    expect(useStore.getState().itinerary).toBe(final);
+    expect(useStore.getState().solving).toBe(false);
+    expect(solverClient.evaluateBaseSuggestions).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(solverClient.evaluateBaseSuggestions).mock.calls[0]![2]).toBe(final);
+  });
+
+  it("with the API disabled, the estimate is final: solving clears and suggestions run once", () => {
+    const solves = captureCalls("solve");
+    const trip = tokyoHakone();
+    resetForTrip(trip, { itinerary: null });
+    useStore.getState().regenerate();
+    solves[0]!.onDone(itin(1));
+    expect(useStore.getState().solving).toBe(false);
+    expect(solverClient.evaluateBaseSuggestions).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("bug #6: deleting the open trip resets like closeTrip", () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it("clears history/solving/suggestions and invalidates the in-flight solve", async () => {
+    const solves = captureCalls("solve");
+    const trip = tokyoHakone();
+    resetForTrip(trip, { itinerary: null });
+    useStore.getState().regenerate();
+    useStore.setState({ past: [trip], future: [trip], suggestedBases: [{ id: "x" } as never] });
+    await useStore.getState().deleteTrip(trip.id);
+    let s = useStore.getState();
+    expect(s.currentTrip).toBeNull();
+    expect(s.past).toEqual([]);
+    expect(s.future).toEqual([]);
+    expect(s.solving).toBe(false);
+    expect(s.suggestedBases).toEqual([]);
+    solves[0]!.onDone(itin(1)); // stale solve landing must not resurrect an itinerary
+    s = useStore.getState();
+    expect(s.itinerary).toBeNull();
+  });
+});
+
+describe("bug #3 follow-up: createTrip doesn't re-queue the previous toast", () => {
+  it("a successfully geocoded city queues no toast (old message is not re-shown)", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          features: [{ type: "Feature", geometry: { coordinates: [139.7, 35.6] }, properties: { name: "Tokyo", osm_id: 1, osm_type: "R" } }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    ) as never;
+    try {
+      useStore.getState().closeTrip();
+      useStore.setState({ trips: [], toast: "older message", repo: new LocalRepository() });
+      useStore.setState({ toasts: [] });
+      await useStore.getState().createTrip("T", "Tokyo", "2026-04-01", "2026-04-02");
+      expect(useStore.getState().currentTrip?.name).toBe("T");
+      expect(useStore.getState().toasts).toEqual([]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

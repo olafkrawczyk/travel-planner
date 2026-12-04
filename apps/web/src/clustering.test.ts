@@ -134,3 +134,28 @@ describe("applyAutoCluster", () => {
     expect(viaRecipe.places.map((p) => p.region)).toEqual(viaWrapper.places.map((p) => p.region));
   });
 });
+
+describe("applyAutoCluster k-means naming", () => {
+  it("never reuses a 'District N' name already held by an existing region", () => {
+    // Majority unassigned -> k-means path even though a region already exists.
+    const trip = makeTrip(
+      [
+        place({ id: "old", lat: 10, lng: 10, region: "District 1" }),
+        place({ id: "a1", lat: 0, lng: 0 }),
+        place({ id: "a2", lat: 0.1 * DEG_PER_KM, lng: 0 }),
+        place({ id: "b1", lat: 50 * DEG_PER_KM, lng: 0 }),
+        place({ id: "b2", lat: 50.1 * DEG_PER_KM, lng: 0 }),
+      ],
+      2,
+    );
+    const next = autoClusterTrip(trip);
+    const regionOf = (id: string) => next.places.find((p) => p.id === id)!.region;
+    expect(regionOf("old")).toBe("District 1");
+    for (const id of ["a1", "a2", "b1", "b2"]) {
+      expect(regionOf(id)).toBeDefined();
+      expect(regionOf(id)).not.toBe("District 1");
+    }
+    expect(regionOf("a1")).toBe(regionOf("a2"));
+    expect(regionOf("a1")).not.toBe(regionOf("b1"));
+  });
+});
