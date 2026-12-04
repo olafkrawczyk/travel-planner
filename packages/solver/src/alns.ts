@@ -2,7 +2,7 @@ import type { UnscheduledReason } from "@app/domain";
 import { parseHHMM } from "@app/domain";
 import { mulberry32, pick, randInt, shuffle, type Rng } from "./rng";
 import { type Problem, reasonFor } from "./matrix";
-import { computeTimes, sequenceDay } from "./sequence";
+import { budgetOverrunMin, computeTimes, sequenceDay } from "./sequence";
 
 /** Solver state: ordered place ids per day index, plus the unscheduled pool. */
 export interface State {
@@ -29,7 +29,7 @@ export interface Evaluation {
    * this trip" without the smoothing `imbalance` applies.
    */
   utilisationSpread: number;
-  /** Total minutes days run past their soft end (force-relaxed days excluded). */
+  /** Total minutes days run past their soft end (forced places' own share excluded). */
   overBudgetMin: number;
 }
 
@@ -79,13 +79,13 @@ interface DayStat {
 function computeDayStat(problem: Problem, dayIdx: number, order: string[]): DayStat {
   const day = problem.dayList[dayIdx]!;
   const times = computeTimes(problem, day, order);
-  // Force-relaxed days opted into ending past `day.end` — exempt from the
-  // over-budget penalty (same detection as `computeTimes`).
-  const forceRelaxed = order.some((id) => problem.placesById.get(id)?.forceDayId === day.id);
+  // Forced places (forceDayId === day.id) opted into ending past `day.end`,
+  // but only for their own share: `budgetEndMin` is the end of the day's
+  // non-forced content, so any overrun by non-forced places is still charged
+  // (same rule as `computeTimes`' feasibility check).
   const dayStart = parseHHMM(day.start);
   const dayEnd = parseHHMM(day.end);
-  const overBudgetMin =
-    !forceRelaxed && Number.isFinite(times.endMin) ? Math.max(0, times.endMin - dayEnd) : 0;
+  const overBudgetMin = budgetOverrunMin(problem, day, times);
   // An infeasible day's endMin is +Infinity (sequence.ts); excluding it here
   // keeps the imbalance term finite so BIG_PENALTY alone (below) grades
   // infeasibility — one infinite endMin must not make every infeasible
@@ -232,8 +232,49 @@ export function cloneState(s: State, activeDays?: readonly number[]): State {
 }
 
 /**
+ * Where each `day.pinnedOrder` member is pinned: its day index and its rank
+ * in that day's pinned order. A place listed on several days is pinned to
+ * the first; a pin that contradicts the place's appointment or forced day is
+ * ignored (those are harder constraints). Cached per problem.
+ */
+const pinCache = new WeakMap<Problem, Map<string, { day: number; rank: number }>>();
+export function pinIndex(problem: Problem): Map<string, { day: number; rank: number }> {
+  let idx = pinCache.get(problem);
+  if (idx) return idx;
+  idx = new Map();
+  const schedulable = new Map(problem.places.map((p) => [p.id, p]));
+  problem.dayList.forEach((day, d) => {
+    (day.pinnedOrder ?? []).forEach((id, rank) => {
+      if (idx!.has(id)) return;
+      const p = schedulable.get(id);
+      if (!p) return;
+      if (p.appointment && p.appointment.dayId !== day.id) return;
+      if (p.forceDayId && p.forceDayId !== day.id) return;
+      idx!.set(id, { day: d, rank });
+    });
+  });
+  pinCache.set(problem, idx);
+  return idx;
+}
+
+/** Whether `order` keeps day `dayIdx`'s pinned places in their pinned relative order. */
+export function respectsPinnedOrder(problem: Problem, dayIdx: number, order: string[]): boolean {
+  if (!(problem.dayList[dayIdx]?.pinnedOrder?.length)) return true;
+  const pins = pinIndex(problem);
+  let last = -1;
+  for (const id of order) {
+    const pin = pins.get(id);
+    if (!pin || pin.day !== dayIdx) continue;
+    if (pin.rank < last) return false;
+    last = pin.rank;
+  }
+  return true;
+}
+
+/**
  * Remove `q` places from active, unlocked days using the chosen strategy.
- * Places in `pinnedToDay` are never removed. Returns the removed place ids
+ * Places in `pinnedToDay`, and `day.pinnedOrder` members on their pinned
+ * day, are never removed. Returns the removed place ids
  * (day lists modified in place).
  */
 function ruin(
@@ -255,8 +296,14 @@ function ruin(
   const q = Math.max(1, Math.round(scheduled.length * (0.1 + rng() * 0.1)));
   const removed: string[] = [];
 
+  // day.pinnedOrder members sitting on their pinned day are as immovable as
+  // drag pins (same rule as `isProtected` for the balance operators).
+  const pins = pinIndex(problem);
+  const onPinnedDay: string[] = [];
+  for (const s of scheduled) if (pins.get(s.id)?.day === s.dayIdx) onPinnedDay.push(s.id);
   const keepPinned = (victims: Set<string>): void => {
     if (pinnedToDay) for (const id of pinnedToDay.keys()) victims.delete(id);
+    for (const id of onPinnedDay) victims.delete(id);
   };
 
   const strategy = randInt(rng, 3);
@@ -399,7 +446,9 @@ export function regionCompatible(
  * refuses the day outright when the place's region would newly mix with an
  * already-established, different region there; callers that must never be
  * blocked by region coherence (the final repair pass, explicit force-insert)
- * leave it at the default `false`.
+ * leave it at the default `false`. Never inserts into a locked day, never puts
+ * a `day.pinnedOrder` member on another day, and never picks a position that
+ * changes the pinned relative order.
  */
 export function insertPlace(
   problem: Problem,
@@ -409,13 +458,21 @@ export function insertPlace(
   relaxBudget = false,
   respectRegions = false,
 ): boolean {
+  const day = problem.dayList[dayIdx]!;
+  // Locked days are never modified by insertion.
+  if (day.locked) return false;
+  // A day.pinnedOrder member may only ever sit on its pinned day.
+  const pin = pinIndex(problem).get(placeId);
+  if (pin && pin.day !== dayIdx) return false;
   if (respectRegions && !regionCompatible(problem, state, dayIdx, placeId)) return false;
   const list = state.days[dayIdx] ?? [];
-  const day = problem.dayList[dayIdx]!;
+  const checkPins = pin !== undefined;
   let bestPos = -1;
   let bestCost = Number.POSITIVE_INFINITY;
   for (let pos = 0; pos <= list.length; pos++) {
     const trial = [...list.slice(0, pos), placeId, ...list.slice(pos)];
+    // Inserting a pinned place must not change the pinned relative order.
+    if (checkPins && !respectsPinnedOrder(problem, dayIdx, trial)) continue;
     const times = computeTimes(problem, day, trial, relaxBudget);
     if (!times.feasible) continue;
     const cost = problem.weights.travel * times.travelMin + problem.weights.wait * times.waitMin;
@@ -430,16 +487,13 @@ export function insertPlace(
 }
 
 /**
- * Overrun minutes past the day's soft end for the given order — 0 for
- * force-relaxed days (they opted in) and for hard-infeasible orders (already
- * charged `BIG_PENALTY`).
+ * Overrun minutes past the day's soft end for the given order, not counting
+ * forced places' own share (they opted in — see `computeTimes`) — 0 for
+ * hard-infeasible orders (already charged `BIG_PENALTY`).
  */
 export function overMinutes(problem: Problem, dayIdx: number, order: string[]): number {
   const day = problem.dayList[dayIdx]!;
-  if (order.some((id) => problem.placesById.get(id)?.forceDayId === day.id)) return 0;
-  const times = computeTimes(problem, day, order);
-  if (!Number.isFinite(times.endMin)) return 0;
-  return Math.max(0, times.endMin - parseHHMM(day.end));
+  return budgetOverrunMin(problem, day, computeTimes(problem, day, order));
 }
 
 /**
@@ -669,8 +723,10 @@ function recreate(
   const sorted = [...toInsert].sort((a, b) => {
     const pa = problem.placesById.get(a);
     const pb = problem.placesById.get(b);
-    const aa = pa?.appointment ? 0 : 1;
-    const ab = pb?.appointment ? 0 : 1;
+    // Appointments first, then forced places (explicit user placements claim
+    // their day before free places fill it), then priority and dwell.
+    const aa = pa?.appointment ? 0 : pa?.forceDayId ? 1 : 2;
+    const ab = pb?.appointment ? 0 : pb?.forceDayId ? 1 : 2;
     if (aa !== ab) return aa - ab;
     if ((pa?.priority ?? 3) !== (pb?.priority ?? 3)) {
       return (pa?.priority ?? 3) - (pb?.priority ?? 3);

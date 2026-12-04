@@ -2,10 +2,12 @@ import type { Problem } from "./matrix";
 
 /**
  * Giant TSP tour over all schedulable places: nearest-neighbour construction
- * (best of all starts), then 2-opt and Or-opt improvement on the symmetric
- * heuristic cost. Deterministic.
+ * from every start, then 2-opt and Or-opt improvement of the `K_STARTS` best
+ * constructions on the symmetric heuristic cost; the cheapest result wins.
+ * Deterministic. `stats` (tests only) records the most improvement passes
+ * any single local search used.
  */
-export function giantTour(problem: Problem, placeIds?: string[]): string[] {
+export function giantTour(problem: Problem, placeIds?: string[], stats?: { passes: number }): string[] {
   const ids = placeIds ?? problem.places.map((p) => p.id);
   const n = ids.length;
   if (n <= 1) return ids;
@@ -22,25 +24,53 @@ export function giantTour(problem: Problem, placeIds?: string[]): string[] {
   );
   const cost = (i: number, j: number): number => d[i]![j]!;
 
-  let best: number[] | null = null;
-  let bestCost = Number.POSITIVE_INFINITY;
-  for (let start = 0; start < n; start++) {
-    const tour = nearestNeighbour(n, start, cost);
-    const c = tourCost(tour, cost);
-    if (c < bestCost) {
-      bestCost = c;
-      best = tour;
+  // Local search from the K best nearest-neighbour starts (not just the
+  // best one): 2-opt/Or-opt converges in a handful of passes, and different
+  // starts land in different local optima.
+  const starts = Array.from({ length: n }, (_, start) => nearestNeighbour(n, start, cost))
+    .map((t, start) => ({ t, start, c: tourCost(t, cost) }))
+    .sort((x, y) => x.c - y.c || x.start - y.start)
+    .slice(0, Math.min(K_STARTS, n));
+  let bestTour: number[] | null = null;
+  let bestTourCost = Number.POSITIVE_INFINITY;
+  for (const { t } of starts) {
+    const improvedTour = localSearch(t, n, cost, stats);
+    const c = tourCost(improvedTour, cost);
+    if (c < bestTourCost - 1e-9) {
+      bestTourCost = c;
+      bestTour = improvedTour;
     }
   }
-  let tour = best!;
+  return bestTour!.map((i) => ids[i]!);
+}
 
+/**
+ * Local-search restarts. Before the 2-opt termination fix the loop always
+ * ran its full 100 guard passes (see `localSearch`), whose accidental
+ * perturbation happened to reach better tours than one clean descent; a few
+ * clean restarts recover that quality (identical Tokyo/Warsaw tours) for far
+ * fewer passes in total.
+ */
+const K_STARTS = 4;
+
+function localSearch(
+  initial: number[],
+  n: number,
+  cost: (i: number, j: number) => number,
+  stats?: { passes: number },
+): number[] {
+  let tour = initial;
   let improved = true;
   let guard = 0;
   while (improved && guard++ < 100) {
+    if (stats) stats.passes = Math.max(stats.passes, guard);
     improved = false;
-    // 2-opt (tour treated as a cycle)
+    // 2-opt (tour treated as a cycle). At i = 0 the predecessor of tour[0]
+    // is tour[n-1], so j = n-1 would make the "reversal" the whole cycle:
+    // a = e and b = f, delta 0 vs. a positive cost → it was always accepted
+    // and kept `improved` true for every guard pass. Exclude that move.
     for (let i = 0; i < n - 1; i++) {
-      for (let j = i + 2; j < n; j++) {
+      for (let j = i + 2; j < (i === 0 ? n - 1 : n); j++) {
         const a = tour[i - 1 < 0 ? n - 1 : i - 1]!;
         const b = tour[i]!;
         const e = tour[j]!;
@@ -92,7 +122,7 @@ export function giantTour(problem: Problem, placeIds?: string[]): string[] {
     }
   }
 
-  return tour.map((i) => ids[i]!);
+  return tour;
 }
 
 function nearestNeighbour(

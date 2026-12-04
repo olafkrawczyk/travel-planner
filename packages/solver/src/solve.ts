@@ -7,7 +7,7 @@ import {
   type UnscheduledReason,
   parseHHMM,
 } from "@app/domain";
-import { alns, evaluate, insertPlace, type State } from "./alns";
+import { alns, evaluate, insertPlace, pinIndex, type State } from "./alns";
 import { classifyUnscheduled, explainUnscheduled } from "./explain";
 import { clusterFirstSequence } from "./cluster";
 import { giantTour } from "./giantTour";
@@ -112,6 +112,18 @@ function bestRotationSplit(problem: Problem, tour: string[]): string[][] {
 }
 
 /**
+ * Day index a place is anchored to: its appointment's day, else its forced
+ * day, else the day whose `pinnedOrder` lists it. `-1` when the named day no
+ * longer exists; `undefined` when the place is free to go anywhere.
+ */
+function anchorDayIdx(problem: Problem, id: string): number | undefined {
+  const p = problem.placesById.get(id);
+  const named = p?.appointment?.dayId ?? p?.forceDayId;
+  if (named) return problem.dayList.findIndex((d) => d.id === named);
+  return pinIndex(problem).get(id)?.day;
+}
+
+/**
  * Full solve: heuristic matrix → giant tour → Prins split → per-day
  * sequencing → ALNS improvement. Emits the initial feasible itinerary via
  * onProgress before improving it (anytime behaviour).
@@ -128,18 +140,33 @@ export function solve(opts: SolveOptions): Itinerary {
   }
 
   const state: State = { days: [], pool: [] };
+  // Places anchored to a specific day — appointment, Place.forceDayId, or a
+  // day.pinnedOrder entry — are constructed on that day regardless of where
+  // the tour split put them. A locked day keeps only its existing content;
+  // a fresh solve has none, so it takes nothing but the places anchored to it.
+  const candidates: string[][] = problem.dayList.map(() => []);
   for (let d = 0; d < problem.dayList.length; d++) {
-    const day = problem.dayList[d]!;
-    // A place forced onto another day (Place.forceDayId) must not be
-    // constructed here — it belongs to the pool until the repair pass
-    // inserts it on its forced day.
-    const segment: string[] = [];
     for (const id of segments[d] ?? []) {
-      const p = problem.placesById.get(id);
-      if (p?.forceDayId && p.forceDayId !== day.id) state.pool.push(id);
-      else segment.push(id);
+      const anchor = anchorDayIdx(problem, id);
+      if (anchor === undefined) {
+        if (problem.dayList[d]!.locked) state.pool.push(id);
+        else candidates[d]!.push(id);
+      } else if (anchor >= 0) {
+        candidates[anchor]!.push(id);
+      } else {
+        state.pool.push(id); // anchored to a day that no longer exists
+      }
     }
-    const res = sequenceDay(problem, day, segment);
+  }
+  for (const p of problem.places) {
+    const anchor = anchorDayIdx(problem, p.id);
+    if (anchor !== undefined && anchor >= 0 && !candidates[anchor]!.includes(p.id) && !state.pool.includes(p.id)) {
+      // Not in any segment (e.g. dropped by the clusterFirst sequencer).
+      candidates[anchor]!.push(p.id);
+    }
+  }
+  for (let d = 0; d < problem.dayList.length; d++) {
+    const res = sequenceDay(problem, problem.dayList[d]!, candidates[d]!);
     state.days.push(res.order);
     for (const drop of res.dropped) state.pool.push(drop.placeId);
   }
@@ -169,11 +196,15 @@ export function solve(opts: SolveOptions): Itinerary {
  * feasible, on an allowed day that also holds lower-priority places.
  *
  * Places with `Place.forceDayId` are treated like a soft appointment: only
- * their forced day is tried, and that day's time budget is relaxed (hard
- * constraints still apply).
+ * their forced day is tried, and that day's time budget is relaxed for the
+ * forced place's own share only — the day's other places must still fit by
+ * `day.end` (see `computeTimes`); hard constraints still apply.
  *
  * When `dayIdxs` is given (incremental resolve), only those days are tried —
- * untouched days stay verbatim.
+ * untouched days stay verbatim — except for places in `anyDayIds` (places an
+ * edit's re-sequence just dropped), which may go to any unlocked day: keeping
+ * them confined to the edited day would leave them unscheduled while other
+ * days have room.
  *
  * clusterFirst region protection (see `alns.ts`'s `regionCompatible`) is
  * bypassed here ONLY for must-priority places: the itinerary-solver spec
@@ -186,7 +217,7 @@ export function solve(opts: SolveOptions): Itinerary {
  * pooled (reported unscheduled) instead, same as it would if no day had
  * physical room for it.
  */
-export function repairPass(problem: Problem, state: State, dayIdxs?: Set<number>): void {
+export function repairPass(problem: Problem, state: State, dayIdxs?: Set<number>, anyDayIds?: Set<string>): void {
   const clusterFirst = problem.settings?.solverStrategy === "clusterFirst";
   const sorted = state.pool
     .filter((id) => problem.placesById.has(id))
@@ -204,7 +235,7 @@ export function repairPass(problem: Problem, state: State, dayIdxs?: Set<number>
     for (let d = 0; d < problem.dayList.length; d++) {
       const day = problem.dayList[d]!;
       if (day.locked) continue;
-      if (dayIdxs && !dayIdxs.has(d)) continue;
+      if (dayIdxs && !dayIdxs.has(d) && !anyDayIds?.has(id)) continue;
       if (p.appointment && p.appointment.dayId !== day.id) continue;
       if (p.forceDayId && p.forceDayId !== day.id) continue;
       if (insertPlace(problem, state, d, id, false, respectRegions)) {
@@ -243,15 +274,22 @@ export function resolve(opts: ResolveOptions): Itinerary {
 
   // Reconstruct state from the previous itinerary.
   const prevByDay = new Map(previous.days.map((d) => [d.dayId, d]));
-  const state: State = { days: [], pool: [] };
+  const state: State = { days: trip.days.map(() => []), pool: [] };
   const dayIdxOfPlace = new Map<string, number>();
-  trip.days.forEach((day, i) => {
+  // Locked days first: they keep their previous content verbatim (minus
+  // places deleted from the trip) even when a place's appointment/force-day
+  // now names another day — and a place they keep is claimed, so it can
+  // never also appear on another day.
+  const lockedFirst = trip.days.map((_, i) => i).sort((a, b) => Number(!!trip.days[b]!.locked) - Number(!!trip.days[a]!.locked));
+  for (const i of lockedFirst) {
+    const day = trip.days[i]!;
     const plan = prevByDay.get(day.id);
     const order = (plan?.stops ?? [])
       .map((s) => s.placeId)
       .filter((id) => {
         const p = problem.placesById.get(id);
-        if (!p || problem.baseIdSet.has(id)) return false;
+        if (!p || problem.baseIdSet.has(id) || dayIdxOfPlace.has(id)) return false;
+        if (day.locked) return true;
         // A place with an appointment or a force-day for another day cannot
         // stay on this day.
         return !(
@@ -259,9 +297,9 @@ export function resolve(opts: ResolveOptions): Itinerary {
           (p.forceDayId && p.forceDayId !== day.id)
         );
       });
-    state.days.push(order);
+    state.days[i] = order;
     for (const id of order) dayIdxOfPlace.set(id, i);
-  });
+  }
   const scheduledSet = new Set(dayIdxOfPlace.keys());
   for (const u of previous.unscheduled) {
     if (problem.placesById.has(u.placeId) && !scheduledSet.has(u.placeId) && !state.pool.includes(u.placeId)) {
@@ -296,6 +334,13 @@ export function resolve(opts: ResolveOptions): Itinerary {
         activeDays.add(sourceIdx);
       } else {
         state.pool = state.pool.filter((id) => id !== edit.placeId);
+        // The caller may have already recorded the drag on the place
+        // (forceDayId = target), which filtered it off its previous day during
+        // reconstruction above. That day still lost a stop, so re-optimize it
+        // too (fill the freed time) — unless it's locked.
+        const prevDayId = previous.days.find((d) => d.stops.some((s) => s.placeId === edit.placeId))?.dayId;
+        const prevIdx = prevDayId === undefined ? -1 : trip.days.findIndex((d) => d.id === prevDayId);
+        if (prevIdx >= 0 && prevIdx !== targetIdx && unlocked(prevIdx)) activeDays.add(prevIdx);
       }
       state.days[targetIdx] = [...(state.days[targetIdx] ?? []), edit.placeId];
       activeDays.add(targetIdx);
@@ -308,7 +353,15 @@ export function resolve(opts: ResolveOptions): Itinerary {
     // place stays unscheduled.
     const targetIdx = trip.days.findIndex((d) => d.id === edit.dayId);
     const p = problem.placesById.get(edit.placeId);
-    if (targetIdx >= 0 && p && unlocked(targetIdx) && !(p.appointment && p.appointment.dayId !== edit.dayId)) {
+    const sourceIdx = dayIdxOfPlace.get(edit.placeId);
+    const sourceOk = sourceIdx === undefined || unlocked(sourceIdx);
+    if (targetIdx >= 0 && p && unlocked(targetIdx) && sourceOk && !(p.appointment && p.appointment.dayId !== edit.dayId)) {
+      // Move, never copy: take the place off whichever day holds it now (that
+      // day is re-sequenced too) as well as the pool.
+      if (sourceIdx !== undefined && sourceIdx !== targetIdx) {
+        state.days[sourceIdx] = state.days[sourceIdx]!.filter((id) => id !== edit.placeId);
+        activeDays.add(sourceIdx);
+      }
       state.days[targetIdx] = (state.days[targetIdx] ?? []).filter((id) => id !== edit.placeId);
       state.pool = state.pool.filter((id) => id !== edit.placeId);
       if (!insertPlace(problem, state, targetIdx, edit.placeId, true)) {
@@ -316,7 +369,7 @@ export function resolve(opts: ResolveOptions): Itinerary {
       }
       activeDays.add(targetIdx);
     }
-    // Unknown day or locked target: no-op.
+    // Unknown day, locked target or locked source: no-op.
   } else {
     // movePlace / dwellChange: only the day currently holding the place.
     const sourceIdx = dayIdxOfPlace.get(edit.placeId);
@@ -324,10 +377,12 @@ export function resolve(opts: ResolveOptions): Itinerary {
   }
 
   // Re-sequence affected days (starting from their current order).
+  const droppedByResequence = new Set<string>();
   for (const d of activeDays) {
     const res = sequenceDay(problem, problem.dayList[d]!, state.days[d] ?? []);
     state.days[d] = res.order;
     for (const drop of res.dropped) {
+      droppedByResequence.add(drop.placeId);
       if (!state.pool.includes(drop.placeId)) state.pool.push(drop.placeId);
     }
   }
@@ -347,25 +402,27 @@ export function resolve(opts: ResolveOptions): Itinerary {
       ? (s) => opts.onProgress!(finalize(problem, s, previous))
       : undefined,
   });
-  repairPass(problem, best, activeDays);
+  repairPass(problem, best, activeDays, droppedByResequence);
   return finalize(problem, best, previous);
 }
 
 /**
  * Build the final Itinerary from a State. Locked days are copied verbatim
- * from `previous` (when available); every other day's stops/legs are computed
+ * from `previous` (when available and still matching the state — a place
+ * deleted from the trip forces a recompute); every other day's stops/legs are computed
  * by forward time propagation over its order — no re-optimization here, so
  * progress callbacks stay cheap.
  */
-export function finalize(problem: Problem, state: State, previous: Itinerary | undefined): Itinerary {
+export function finalize(problem: Problem, rawState: State, previous: Itinerary | undefined): Itinerary {
+  const state = uniqueState(problem, rawState);
   const prevByDay = new Map<string, DayPlan>(previous?.days.map((d) => [d.dayId, d]) ?? []);
   const unscheduled: { placeId: string; reason: UnscheduledReason; explanation: string }[] = [];
   let totalTravel = 0;
   let totalWait = 0;
 
   const days: DayPlan[] = problem.dayList.map((day, d) => {
-    if (day.locked && prevByDay.has(day.id)) {
-      const prev = prevByDay.get(day.id)!;
+    const prev = prevByDay.get(day.id);
+    if (day.locked && prev && sameOrder(prev.stops.map((st) => st.placeId), state.days[d] ?? [])) {
       totalTravel += prev.legs.reduce((acc, l) => acc + l.minutes, 0);
       totalWait += prev.stops.reduce((acc, s) => acc + s.waitMin, 0);
       return prev;
@@ -407,6 +464,28 @@ export function finalize(problem: Problem, state: State, previous: Itinerary | u
       score: round(evalResult.objective),
     },
   };
+}
+
+function sameOrder(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((id, i) => id === b[i]);
+}
+
+/**
+ * Final invariant: every place id appears at most once across all days plus
+ * the pool. Locked days win (they are shown verbatim), then earlier days; a
+ * scheduled place is dropped from the pool. Returns a copy.
+ */
+function uniqueState(problem: Problem, state: State): State {
+  const seen = new Set<string>();
+  const days: string[][] = state.days.map(() => []);
+  const order = state.days.map((_, i) => i).sort(
+    (a, b) => Number(!!problem.dayList[b]?.locked) - Number(!!problem.dayList[a]?.locked) || a - b,
+  );
+  for (const d of order) {
+    days[d] = state.days[d]!.filter((id) => (seen.has(id) ? false : (seen.add(id), true)));
+  }
+  const pool = state.pool.filter((id) => (seen.has(id) ? false : (seen.add(id), true)));
+  return { days, pool };
 }
 
 function round(x: number): number {

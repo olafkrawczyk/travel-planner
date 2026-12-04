@@ -82,7 +82,16 @@ describe("classifyUnscheduled: clusterFirst region-aware diagnostic (task 1.3)",
     const t = trip({
       places: [
         place({ ...HERE, id: "a0", dwellMin: 60, priority: 1, region: "A" }),
-        place({ ...FAR, id: "b0", dwellMin: 60, priority: 2, region: "B" }),
+        // A real (unmeetable) window: window_conflict is only ever reported
+        // for a place that has opening hours or an appointment.
+        place({
+          ...FAR,
+          id: "b0",
+          dwellMin: 60,
+          priority: 2,
+          region: "B",
+          openingHours: { "2026-04-01": [{ start: "06:00", end: "07:00" }] },
+        }),
         place({ ...HERE, id: "baseA", category: "hotel", dwellMin: 0 }),
       ],
       days: [{ id: "d1", start: "09:00", end: "13:00" }],

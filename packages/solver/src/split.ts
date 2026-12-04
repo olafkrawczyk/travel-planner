@@ -23,7 +23,8 @@ const OVERRUN_PENALTY = 1e7;
  * Segment cost = baseStart -> segment -> baseEnd incl. dwell and travel.
  * Time-budget overruns and appointment violations are heavily penalised (but
  * finite) so the DP always yields a full partition; violations are later
- * reported as unscheduled by day sequencing.
+ * reported as unscheduled by day sequencing. Locked days only ever take the
+ * empty segment (a fresh split has no previous content to keep for them).
  */
 export function split(problem: Problem, tour: string[]): SplitResult {
   const days = problem.dayList;
@@ -43,6 +44,17 @@ export function split(problem: Problem, tour: string[]): SplitResult {
     const endNode = day.endLocation === "base" ? day.baseEndId : day.endLocation;
 
     const grid: number[][] = [];
+    if (day.locked) {
+      // A locked day keeps only its existing content, which `split` (fresh
+      // construction) does not have: it may only take the empty segment.
+      for (let i = 0; i <= N; i++) {
+        const row = new Array(N + 1).fill(Number.POSITIVE_INFINITY);
+        row[i] = 0;
+        grid.push(row);
+      }
+      segCost.push(grid);
+      continue;
+    }
     for (let i = 0; i <= N; i++) {
       grid.push(new Array(N + 1).fill(Number.POSITIVE_INFINITY));
       let travel = 0;
@@ -114,7 +126,13 @@ export function split(problem: Problem, tour: string[]): SplitResult {
     }
   }
 
-  // Reconstruct cut points (always complete: every segment cost is finite).
+  // Every unlocked day's segment costs are finite, so the partition is
+  // complete unless every day is locked: then nothing can be placed.
+  if (!Number.isFinite(dp[D]![N]!)) {
+    return { segments: days.map(() => []), cost: N === 0 ? 0 : Number.POSITIVE_INFINITY };
+  }
+
+  // Reconstruct cut points.
   const cuts: number[] = new Array(D + 1);
   let pos = N;
   for (let d = D; d >= 1; d--) {

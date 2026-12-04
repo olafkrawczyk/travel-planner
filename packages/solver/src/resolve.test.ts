@@ -53,6 +53,31 @@ describe("resolve (incremental re-solve)", () => {
     expect(second.days).toHaveLength(first.days.length);
   });
 
+  it("dragToDay with forceDayId already recorded still re-optimizes the source day", () => {
+    // Over-full trip so there are unscheduled places to backfill freed time.
+    const t = makeTrip();
+    for (const p of t.places) if (p.category !== "hotel") p.dwellMin = 150;
+    const first = solve({ trip: t, ...SOLVE_OPTS });
+    expect(first.unscheduled.length).toBeGreaterThan(0);
+    const fromDay = first.days.findIndex((d) => d.stops.length > 0);
+    const moved = first.days[fromDay]!.stops[0]!.placeId;
+    const targetDay = (fromDay + 1) % first.days.length;
+    // The web store records the drag on the place before resolving.
+    t.places.find((p) => p.id === moved)!.forceDayId = t.days[targetDay]!.id;
+
+    const second = resolve({
+      trip: t,
+      previous: first,
+      edit: { type: "dragToDay", placeId: moved, dayId: t.days[targetDay]!.id },
+      ...SOLVE_OPTS,
+    });
+
+    const fromIds = second.days[fromDay]!.stops.map((s) => s.placeId);
+    expect(fromIds).not.toContain(moved);
+    // The freed time was backfilled from the unscheduled pool.
+    expect(fromIds.length).toBeGreaterThanOrEqual(first.days[fromDay]!.stops.length);
+  });
+
   it("locked day is untouched by a full re-solve", () => {
     const t = makeTrip();
     t.days[1]!.locked = true;

@@ -88,9 +88,20 @@ export function classifyUnscheduled(problem: Problem, state: State, placeId: str
   const p = problem.placesById.get(placeId);
   if (!p) return "no_time";
   if (!Number.isFinite(p.lat) || !Number.isFinite(p.lng)) return "unreachable";
+  const days = allowedDays(problem, p);
+  // window_conflict names an opening-hours / appointment-time blocker; a
+  // place with neither can only be out of time, whatever the probe says
+  // (e.g. a day had room but an incremental edit never tried it).
+  const hasWindows =
+    !!p.appointment ||
+    days.some((d) => {
+      const date = problem.dayList[d]!.date;
+      return !!date && (windowsForDate(p, date)?.length ?? 0) > 0;
+    });
+  if (!hasWindows) return "no_time";
   const clusterFirst = problem.settings?.solverStrategy === "clusterFirst";
   const respectRegions = clusterFirst && p.priority !== 1;
-  for (const d of allowedDays(problem, p)) {
+  for (const d of days) {
     const day = problem.dayList[d]!;
     if (fitsIgnoringWindow(problem, state, d, day, state.days[d] ?? [], p, respectRegions)) return "window_conflict";
   }
@@ -117,8 +128,26 @@ export function explainUnscheduled(
   return explainNoTime(problem, state, p);
 }
 
+/**
+ * Why a place anchored to one day (appointment / forced day) has no day it
+ * may go to at all, or null when it does have one. There is no dedicated
+ * reason code for this in the domain schema, so it is reported as `no_time`
+ * with this specific explanation instead of a misleading "not enough time".
+ */
+function anchorDayProblem(problem: Problem, p: Place): string | null {
+  const what = p.appointment ? "appointment" : "forced";
+  const forcedId = p.appointment?.dayId ?? p.forceDayId;
+  if (!forcedId) return null;
+  const d = problem.dayList.findIndex((day) => day.id === forcedId);
+  if (d < 0) return `Its ${what} day no longer exists in the trip — pick another day for it.`;
+  if (problem.dayList[d]!.locked) return `Its ${what} day (day ${d + 1}) is locked — unlock that day to schedule it.`;
+  return null;
+}
+
 /** no_time: quantify the shortfall — needed minutes vs the best day's free slack. */
 function explainNoTime(problem: Problem, state: State, p: Place): string {
+  const anchored = anchorDayProblem(problem, p);
+  if (anchored) return anchored;
   let bestFree = Number.NEGATIVE_INFINITY;
   let bestTravel = 0;
   for (const d of allowedDays(problem, p)) {

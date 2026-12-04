@@ -104,12 +104,24 @@ export function feasibleVisit(
   return { rawArrive, arrive: visitStart, wait };
 }
 
+/** Latest minute any day may end at: emitted HH:MM times wrap at 24:00. */
+export const MIDNIGHT_MIN = 24 * 60;
+
 /**
  * Forward time propagation over an order. Appointment windows are hard and
  * only apply on the appointment's own day; an appointment place appearing on
  * any other day makes the order infeasible. Opening-hour windows (per date)
  * are equally hard: early arrivals wait for opening, visits ending after
  * closing make the order infeasible.
+ *
+ * Soft day budget: the day must end by `day.end`. Places with
+ * `forceDayId === day.id` are exempt from that budget, but ONLY for their own
+ * share of the day — the non-forced places of the order must still fit by
+ * `day.end` on their own (see `budgetEndMin`). Exempting the whole day
+ * whenever one forced place was present let every other place pile onto it.
+ * `relaxBudget` (explicit force-insert) drops the soft budget entirely.
+ * Independently of any relaxation, a day can never run past midnight (times
+ * would silently wrap in HH:MM) — that is a hard limit.
  */
 export function computeTimes(
   problem: Problem,
@@ -117,14 +129,57 @@ export function computeTimes(
   order: string[],
   relaxBudget = false,
   ignoreWindows = false,
-): { feasible: boolean; stops: Stop[]; legs: Leg[]; travelMin: number; waitMin: number; endMin: number } {
-  // A day holding a place with `forceDayId === day.id` has its soft time
-  // budget relaxed (hard constraints — appointments, opening windows — still
-  // apply per visit below); the day may then end after `day.end`.
-  const budgetRelaxed =
-    relaxBudget || order.some((id) => problem.placesById.get(id)?.forceDayId === day.id);
-  const dayStart = parseHHMM(day.start);
+): {
+  feasible: boolean;
+  stops: Stop[];
+  legs: Leg[];
+  travelMin: number;
+  waitMin: number;
+  endMin: number;
+  /**
+   * End time counted against the soft budget: `endMin`, or — on a day holding
+   * forced places that ends past `day.end` — the end of the same order with
+   * the forced places removed (their own overrun is opted in). +Infinity for
+   * hard-infeasible orders.
+   */
+  budgetEndMin: number;
+} {
+  const sim = simulate(problem, day, order, ignoreWindows);
+  if (!sim.hardFeasible) return { ...sim, feasible: false, budgetEndMin: Number.POSITIVE_INFINITY };
   const dayEnd = parseHHMM(day.end);
+  let budgetEndMin = sim.endMin;
+  if (sim.endMin > dayEnd && order.some((id) => problem.placesById.get(id)?.forceDayId === day.id)) {
+    const nonForced = order.filter((id) => problem.placesById.get(id)?.forceDayId !== day.id);
+    const sub = simulate(problem, day, nonForced, ignoreWindows);
+    const subEnd = sub.hardFeasible ? sub.endMin : parseHHMM(day.start);
+    budgetEndMin = Math.min(sim.endMin, subEnd);
+  }
+  const withinMidnight = sim.endMin <= Math.max(MIDNIGHT_MIN, dayEnd) + 1e-9;
+  return {
+    feasible: withinMidnight && (relaxBudget || budgetEndMin <= dayEnd),
+    stops: sim.stops,
+    legs: sim.legs,
+    travelMin: sim.travelMin,
+    waitMin: sim.waitMin,
+    endMin: sim.endMin,
+    budgetEndMin,
+  };
+}
+
+/** Minutes a day's order runs past its soft budget (see `computeTimes`'s `budgetEndMin`). */
+export function budgetOverrunMin(problem: Problem, day: DayWindow, times: { budgetEndMin: number }): number {
+  if (!Number.isFinite(times.budgetEndMin)) return 0;
+  return Math.max(0, times.budgetEndMin - parseHHMM(day.end));
+}
+
+/** Raw forward propagation (hard constraints only; no soft-budget check). */
+function simulate(
+  problem: Problem,
+  day: DayWindow,
+  order: string[],
+  ignoreWindows: boolean,
+): { hardFeasible: boolean; stops: Stop[]; legs: Leg[]; travelMin: number; waitMin: number; endMin: number } {
+  const dayStart = parseHHMM(day.start);
   const startNode = day.startLocation === "base" ? day.baseStartId : day.startLocation;
   const endNode = day.endLocation === "base" ? day.baseEndId : day.endLocation;
 
@@ -144,7 +199,7 @@ export function computeTimes(
     travelMin += m.minutes;
     const fit = feasibleVisit(place, day, arriveAbs, ignoreWindows);
     if (!fit) {
-      return { feasible: false, stops: [], legs: [], travelMin, waitMin, endMin: Number.POSITIVE_INFINITY };
+      return { hardFeasible: false, stops: [], legs: [], travelMin, waitMin, endMin: Number.POSITIVE_INFINITY };
     }
     const wait = fit.wait;
     waitMin += wait;
@@ -173,14 +228,7 @@ export function computeTimes(
     t += m.minutes;
   }
 
-  return {
-    feasible: budgetRelaxed || t <= dayEnd,
-    stops,
-    legs,
-    travelMin,
-    waitMin,
-    endMin: t,
-  };
+  return { hardFeasible: true, stops, legs, travelMin, waitMin, endMin: t };
 }
 
 /** Cheapest feasible insertion cost of `placeId` at `pos`; null if infeasible. */
@@ -227,9 +275,15 @@ export function sequenceDay(
       parseHHMM(problem.placesById.get(a)!.appointment!.start) -
       parseHHMM(problem.placesById.get(b)!.appointment!.start),
     );
+  // Places forced onto this day (Place.forceDayId) go before the free ones:
+  // they are an explicit user placement and must claim their slot first.
+  const isForced = (id: string): number => (problem.placesById.get(id)?.forceDayId === day.id ? 0 : 1);
   const rest = candidates
     .filter((id) => !pinnedSet.has(id) && !problem.placesById.get(id)?.appointment)
     .sort((a, b) => {
+      const fa = isForced(a);
+      const fb = isForced(b);
+      if (fa !== fb) return fa - fb;
       const pa = problem.placesById.get(a)!;
       const pb = problem.placesById.get(b)!;
       if (pa.priority !== pb.priority) return pa.priority - pb.priority;
