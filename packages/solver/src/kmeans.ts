@@ -1,5 +1,6 @@
 import type { Place } from "@app/domain";
 import { haversineKm } from "@app/geo";
+import { unwrapLng, wrapLng } from "./geoMean";
 
 export interface KMeansOptions {
   /**
@@ -28,12 +29,13 @@ export interface KMeansOptions {
  * copies; `capacity` is what the frontend copy bolted on that this one
  * didn't have.
  *
- * - `k <= 0` returns `[]`.
+ * - A non-integer `k` is floored; `k <= 0` (after flooring, or NaN) returns `[]`.
  * - `k >= places.length` returns one place per cluster
  *   (`[0, 1, 2, ...]`) since there is nothing to actually cluster.
  */
-export function kMeans(places: Place[], k: number, opts: KMeansOptions = {}): number[] {
-  if (k <= 0) return [];
+export function kMeans(places: Place[], kIn: number, opts: KMeansOptions = {}): number[] {
+  const k = Math.floor(kIn);
+  if (!(k > 0)) return [];
   if (k >= places.length) return places.map((_, i) => i);
 
   // K-means++ initialization (deterministic farthest-point variant).
@@ -74,13 +76,17 @@ export function kMeans(places: Place[], k: number, opts: KMeansOptions = {}): nu
       assignNearest(places, centroids, assignments);
     }
 
-    const newCentroids = Array.from({ length: k }, () => ({ lat: 0, lng: 0, count: 0 }));
+    // Longitudes are unwrapped relative to each cluster's first assigned
+    // point before averaging, so a cluster straddling the antimeridian
+    // averages to ~180 rather than ~0 (see geoMean.ts).
+    const newCentroids = Array.from({ length: k }, () => ({ lat: 0, lng: 0, count: 0, refLng: 0 }));
     for (let i = 0; i < places.length; i++) {
       const p = places[i]!;
       const c = assignments[i]!;
       const acc = newCentroids[c]!;
+      if (acc.count === 0) acc.refLng = p.lng;
       acc.lat += p.lat;
-      acc.lng += p.lng;
+      acc.lng += unwrapLng(p.lng, acc.refLng);
       acc.count++;
     }
 
@@ -89,19 +95,29 @@ export function kMeans(places: Place[], k: number, opts: KMeansOptions = {}): nu
       const acc = newCentroids[c]!;
       if (acc.count > 0) {
         const nLat = acc.lat / acc.count;
-        const nLng = acc.lng / acc.count;
+        const nLng = wrapLng(acc.lng / acc.count);
         const cent = centroids[c]!;
-        if (Math.abs(cent.lat - nLat) > 0.0001 || Math.abs(cent.lng - nLng) > 0.0001) {
+        if (Math.abs(cent.lat - nLat) > 0.0001 || Math.abs(unwrapLng(nLng, cent.lng) - cent.lng) > 0.0001) {
           moved = true;
         }
         centroids[c] = { lat: nLat, lng: nLng };
       } else if (capacity !== undefined) {
         // An empty cluster can arise under a capacity cap even though every
-        // point is assigned somewhere; reseed it from a far point so it has
-        // a chance to claim points next iteration instead of sitting empty
-        // for the rest of the run. (Uncapacitated Lloyd's leaves an empty
+        // point is assigned somewhere; reseed it from a point so it has a
+        // chance to claim points next iteration instead of sitting empty
+        // for the rest of the run, preferring one that is not already some
+        // other centroid's exact location (which would just create a
+        // duplicate centroid). (Uncapacitated Lloyd's leaves an empty
         // cluster's centroid unmoved — that branch is unchanged below.)
-        const fallback = places[c % places.length]!;
+        let fallback = places[c % places.length]!;
+        for (let off = 0; off < places.length; off++) {
+          const cand = places[(c + off) % places.length]!;
+          const isCentroid = centroids.some((o, oi) => oi !== c && o.lat === cand.lat && o.lng === cand.lng);
+          if (!isCentroid) {
+            fallback = cand;
+            break;
+          }
+        }
         centroids[c] = { lat: fallback.lat, lng: fallback.lng };
         moved = true;
       }

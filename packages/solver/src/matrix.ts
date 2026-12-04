@@ -200,6 +200,31 @@ function apiEntry(a: Place, b: Place, minutes: number, profile: string): MatrixE
 }
 
 /**
+ * Why an API duration is implausible for `mode` over straight-line `km`, or
+ * null when it is acceptable. A zero (or negative) duration between
+ * distinct points implies infinite speed and is rejected too — it is not a
+ * free leg, it is missing data.
+ */
+function implausibleApiReason(km: number, apiMinutes: number, mode: Mode): string | null {
+  if (km <= 0) return null; // same point: 0 minutes is correct
+  if (!(apiMinutes > 0)) return `reported ${apiMinutes} min for a ${km.toFixed(1)} km leg`;
+  const impliedKmh = km / (apiMinutes / 60);
+  if (impliedKmh > MAX_PLAUSIBLE_SPEED_KMH[mode]) {
+    return `implied ${impliedKmh.toFixed(0)} km/h, too fast for ${mode}`;
+  }
+  return null;
+}
+
+/** Cheapest non-walk heuristic candidate for a car-free leg of
+ *  detour-adjusted distance `km`, as a MatrixEntry. */
+function nonWalkHeuristic(km: number, settings: TripSettings): MatrixEntry | null {
+  const options = modeCandidates(km, settings, false).filter((c) => c.mode !== "walk");
+  if (options.length === 0) return null;
+  const best = options.reduce((lo, c) => (c.minutes < lo.minutes ? c : lo));
+  return { minutes: round1(best.minutes), mode: best.mode, source: "heuristic", explanation: best.explanation };
+}
+
+/**
  * Resolve one pair's api-or-heuristic entry, guarding against implausible
  * API durations (see `MAX_PLAUSIBLE_SPEED_KMH`). A rejected API entry falls
  * back to the heuristic but says so in its explanation — never a silent
@@ -214,36 +239,41 @@ function resolveApiOrHeuristic(
   carAvailable: boolean = settings.carOnly,
 ): MatrixEntry {
   if (!carAvailable) {
+    const heuristic = heuristicEntry(a, b, settings, false);
     if (typeof apiMinutes !== "number" || !Number.isFinite(apiMinutes)) {
-      return heuristicEntry(a, b, settings, false);
+      return heuristic;
     }
-    
+
     const mode = apiMode(profile);
-    // Apply a 5-minute parking overhead to API car times so short hops don't artificially beat walking
-    const adjustedApiMin = mode === "car" ? apiMinutes + 5 : apiMinutes;
-    
-    const candidate = apiEntry(a, b, adjustedApiMin, profile);
-    const km = haversineKm(a.lat, a.lng, b.lat, b.lng);
-    const impliedKmh = apiMinutes > 0 ? km / (apiMinutes / 60) : 0; // use raw apiMinutes for speed check
-    
-    if (impliedKmh > MAX_PLAUSIBLE_SPEED_KMH[candidate.mode]) {
-      const fallback = heuristicEntry(a, b, settings, false);
+    const candidate = apiEntry(a, b, apiMinutes, profile);
+
+    // No car on this day: a driving-profile duration is not a way this
+    // traveller can actually move, so never surface it (or its "car" mode).
+    if (mode === "car") {
       return {
-        ...fallback,
-        explanation: `${fallback.explanation} (API rejected: ${candidate.explanation} implied ${impliedKmh.toFixed(0)} km/h, too fast for ${candidate.mode})`,
+        ...heuristic,
+        explanation: `${heuristic.explanation} (API ${candidate.explanation} ignored: no car on this day)`,
       };
     }
-    
-    // Blend car/foot: If the API says we should drive, but the walk heuristic says walking is faster
-    // (because of driving's parking overhead), just walk instead.
-    if (mode === "car") {
-      const walkFallback = heuristicEntry(a, b, settings, false);
-      if (walkFallback.mode === "walk" && walkFallback.minutes < candidate.minutes) {
-        return {
-          ...walkFallback,
-          explanation: `${walkFallback.explanation} (faster than API car)`,
-        };
-      }
+
+    const km = haversineKm(a.lat, a.lng, b.lat, b.lng);
+    const rejection = implausibleApiReason(km, apiMinutes, candidate.mode);
+    if (rejection) {
+      return {
+        ...heuristic,
+        explanation: `${heuristic.explanation} (API rejected: ${candidate.explanation} ${rejection})`,
+      };
+    }
+
+    if (mode === "walk") {
+      // Same gating as the heuristic and the car branch: people won't walk
+      // past walkMaxKm, and a real walking time slower than the best
+      // transit option should lose to transit — mirroring how the
+      // heuristic takes the cheapest available mode.
+      const detourKm = km * settings.detourFactor;
+      if (detourKm > settings.walkMaxKm) return heuristicEntry(a, b, settings, false);
+      const transitBest = nonWalkHeuristic(detourKm, settings);
+      if (transitBest && transitBest.minutes < candidate.minutes) return transitBest;
     }
 
     return candidate;
@@ -259,14 +289,14 @@ function resolveApiOrHeuristic(
   // 1. Car candidate: driving API if available, else heuristic car curve.
   let carCandidate: MatrixEntry;
   if (hasApi && mode === "car") {
-    const impliedKmh = apiMinutes > 0 ? rawKm / (apiMinutes / 60) : 0;
-    if (impliedKmh <= MAX_PLAUSIBLE_SPEED_KMH.car) {
+    const rejection = implausibleApiReason(rawKm, apiMinutes, "car");
+    if (!rejection) {
       carCandidate = apiEntry(a, b, apiMinutes + 5, profile);
     } else {
       const fallback = heuristicEntry(a, b, settings, true);
       carCandidate = {
         ...fallback,
-        explanation: `${fallback.explanation} (API rejected: ${candidateExplanation(a, b, apiMinutes + 5, profile)} implied ${impliedKmh.toFixed(0)} km/h, too fast for car)`,
+        explanation: `${fallback.explanation} (API rejected: ${candidateExplanation(a, b, apiMinutes + 5, profile)} ${rejection})`,
       };
     }
   } else {
@@ -283,8 +313,8 @@ function resolveApiOrHeuristic(
   if (detourKm <= settings.walkMaxKm) {
     let walkCandidate: MatrixEntry;
     if (hasApi && mode === "walk") {
-      const impliedKmh = apiMinutes > 0 ? rawKm / (apiMinutes / 60) : 0;
-      if (impliedKmh <= MAX_PLAUSIBLE_SPEED_KMH.walk) {
+      const rejection = implausibleApiReason(rawKm, apiMinutes, "walk");
+      if (!rejection) {
         walkCandidate = apiEntry(a, b, apiMinutes, profile);
       } else {
         const walkMin = (detourKm / settings.walkSpeedKmh) * 60;
@@ -292,7 +322,7 @@ function resolveApiOrHeuristic(
           minutes: round1(walkMin),
           mode: "walk",
           source: "heuristic",
-          explanation: `walk heuristic (${detourKm.toFixed(1)} km) (API rejected: ${candidateExplanation(a, b, apiMinutes, profile)} implied ${impliedKmh.toFixed(0)} km/h, too fast for walk)`,
+          explanation: `walk heuristic (${detourKm.toFixed(1)} km) (API rejected: ${candidateExplanation(a, b, apiMinutes, profile)} ${rejection})`,
         };
       }
     } else {

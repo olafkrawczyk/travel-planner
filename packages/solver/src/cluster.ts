@@ -4,11 +4,14 @@ import { haversineKm } from "@app/geo";
 import type { Problem } from "./matrix";
 import { giantTour } from "./giantTour";
 import { split } from "./split";
+import { meanLatLng } from "./geoMean";
 
 export interface Cluster {
   id: string;
   places: Place[];
-  centroid: { lat: number; lng: number };
+  /** Mean of the cluster's finite-coordinate places (antimeridian-safe);
+   *  null when none of its places has a usable coordinate. */
+  centroid: { lat: number; lng: number } | null;
   adjacentRegions: Set<string>;
 }
 
@@ -57,28 +60,21 @@ export function clusterPlaces(
     clusters.get(r)!.push(p);
   }
 
-  const result: Cluster[] = Array.from(clusters.entries()).map(([id, group]) => {
-    let latSum = 0;
-    let lngSum = 0;
-    for (const p of group) {
-      latSum += p.lat;
-      lngSum += p.lng;
-    }
-    return {
-      id,
-      places: group,
-      centroid: {
-        lat: latSum / group.length,
-        lng: lngSum / group.length,
-      },
-      adjacentRegions: new Set<string>(),
-    };
-  });
+  const result: Cluster[] = Array.from(clusters.entries()).map(([id, group]) => ({
+    id,
+    places: group,
+    // Non-finite coordinates are skipped so one bad place can't NaN the
+    // whole region; a region with no usable coordinate gets no centroid.
+    centroid: meanLatLng(group.filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng))),
+    adjacentRegions: new Set<string>(),
+  }));
 
   for (let i = 0; i < result.length; i++) {
     const c1 = result[i]!;
+    if (!c1.centroid) continue;
     for (let j = i + 1; j < result.length; j++) {
       const c2 = result[j]!;
+      if (!c2.centroid) continue;
       const dist = haversineKm(c1.centroid.lat, c1.centroid.lng, c2.centroid.lat, c2.centroid.lng);
       if (dist <= thresholdKm) {
         c1.adjacentRegions.add(c2.id);
@@ -183,29 +179,34 @@ export function assignClustersToDays(
   // Find the closest tied base camp group for each cluster
   const clusterToTiedCamps = new Map<string, number[]>();
 
+  const TIE_BAND_KM = 1.0;
   for (const cluster of clusters) {
-    let bestDist = Number.POSITIVE_INFINITY;
-    const tiedCamps: number[] = [];
-
-    for (const camp of baseCamps) {
+    const centroid = cluster.centroid;
+    // Two passes: each camp's distance (nearest of its start/end base),
+    // then every camp within TIE_BAND_KM of the true minimum, in camp order.
+    const campDist = baseCamps.map((camp) => {
+      if (!centroid) return Number.POSITIVE_INFINITY;
       const baseStart = problem.placesById.get(camp.baseStartId);
       const baseEnd = problem.placesById.get(camp.baseEndId);
-
-      let distStart = Number.POSITIVE_INFINITY;
-      let distEnd = Number.POSITIVE_INFINITY;
-
-      if (baseStart) distStart = haversineKm(cluster.centroid.lat, cluster.centroid.lng, baseStart.lat, baseStart.lng);
-      if (baseEnd) distEnd = haversineKm(cluster.centroid.lat, cluster.centroid.lng, baseEnd.lat, baseEnd.lng);
-
-      const dist = Math.min(distStart, distEnd);
-      if (dist < bestDist - 1.0) {
-        bestDist = dist;
-        tiedCamps.length = 0;
-        tiedCamps.push(camp.index);
-      } else if (Math.abs(dist - bestDist) <= 1.0) {
-        tiedCamps.push(camp.index);
-      }
+      const distStart = baseStart
+        ? haversineKm(centroid.lat, centroid.lng, baseStart.lat, baseStart.lng)
+        : Number.POSITIVE_INFINITY;
+      const distEnd = baseEnd
+        ? haversineKm(centroid.lat, centroid.lng, baseEnd.lat, baseEnd.lng)
+        : Number.POSITIVE_INFINITY;
+      // NaN (a base with non-finite coordinates) never wins.
+      const d = Math.min(distStart, distEnd);
+      return Number.isNaN(d) ? Number.POSITIVE_INFINITY : d;
+    });
+    const minDist = Math.min(Number.POSITIVE_INFINITY, ...campDist);
+    const tiedCamps: number[] = [];
+    if (Number.isFinite(minDist)) {
+      baseCamps.forEach((camp, i) => {
+        if (campDist[i]! - minDist <= TIE_BAND_KM) tiedCamps.push(camp.index);
+      });
     }
+    // No usable distance (null centroid, or no located base): fall back to
+    // the first camp so the cluster's places are still scheduled somewhere.
     clusterToTiedCamps.set(cluster.id, tiedCamps.length > 0 ? tiedCamps : (baseCamps.length > 0 ? [0] : []));
   }
 

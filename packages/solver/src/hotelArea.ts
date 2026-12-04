@@ -3,6 +3,7 @@ import { haversineKm } from "@app/geo";
 import { heuristicEntry } from "./matrix";
 import { staySegments } from "./matrix";
 import { kMeans } from "./kmeans";
+import { meanLatLng, unwrapLng, wrapLng } from "./geoMean";
 import { solve } from "./solve";
 
 /**
@@ -71,9 +72,15 @@ interface WeightedPoint {
  * without dividing by zero (a small epsilon floors the distance used as a
  * weight denominator).
  */
-export function weightedGeometricMedian(points: WeightedPoint[]): { lat: number; lng: number } {
-  if (points.length === 0) return { lat: 0, lng: 0 };
-  if (points.length === 1) return { lat: points[0]!.lat, lng: points[0]!.lng };
+export function weightedGeometricMedian(inputPoints: WeightedPoint[]): { lat: number; lng: number } {
+  if (inputPoints.length === 0) return { lat: 0, lng: 0 };
+  if (inputPoints.length === 1) return { lat: inputPoints[0]!.lat, lng: inputPoints[0]!.lng };
+
+  // Antimeridian safety: work in a continuous longitude space unwrapped
+  // around the first point (haversine is periodic in lng, so distances are
+  // unaffected), then wrap the result back into [-180, 180) at the end.
+  const refLng = inputPoints[0]!.lng;
+  const points = inputPoints.map((p) => ({ ...p, lng: unwrapLng(p.lng, refLng) }));
 
   const totalWeight = points.reduce((sum, p) => sum + p.weight, 0);
   if (!(totalWeight > 0)) {
@@ -85,7 +92,7 @@ export function weightedGeometricMedian(points: WeightedPoint[]): { lat: number;
       lat += p.lat;
       lng += p.lng;
     }
-    return { lat: lat / points.length, lng: lng / points.length };
+    return { lat: lat / points.length, lng: wrapLng(lng / points.length) };
   }
 
   let lat = points.reduce((sum, p) => sum + p.lat * p.weight, 0) / totalWeight;
@@ -115,7 +122,7 @@ export function weightedGeometricMedian(points: WeightedPoint[]): { lat: number;
     if (moved < CONVERGE_EPS_DEG) break;
   }
 
-  return { lat, lng };
+  return { lat, lng: wrapLng(lng) };
 }
 
 /** A place is eligible for hotel-area consideration when it is not itself a
@@ -134,8 +141,10 @@ function isEligiblePlace(p: Place): boolean {
  * 2. Everything else is split geographically via capacity-constrained
  *    `kMeans` (skipped — single group — when there is only one segment),
  *    with resulting clusters matched to segments by greedy
- *    nearest-centroid-to-segment-anchor (the segment's first day's
- *    `baseStartId` place).
+ *    nearest-centroid-to-segment-anchor (the hotel slept in on the
+ *    segment's first day: its `baseEndId`, falling back to `baseStartId`.
+ *    On a changeover day `baseStartId` is the hotel just left, so anchoring
+ *    on it would match the segment to the previous stay's area).
  *
  * Returns one array of places per entry of `segments`, same order/length.
  */
@@ -175,21 +184,19 @@ function assignPlacesToSegments(trip: Trip, segments: number[][]): Place[][] {
   const capacity = Math.ceil((remaining.length / numSegments) * 1.5);
   const assignments = kMeans(remaining, numSegments, { capacity });
 
-  // Centroid of each resulting cluster (some may be empty).
-  const clusterAcc = Array.from({ length: numSegments }, () => ({ lat: 0, lng: 0, count: 0 }));
+  // Centroid of each resulting cluster (null when empty; antimeridian-safe).
+  const clusterMembers: Place[][] = Array.from({ length: numSegments }, () => []);
   for (let i = 0; i < remaining.length; i++) {
-    const c = assignments[i]!;
-    const acc = clusterAcc[c]!;
-    acc.lat += remaining[i]!.lat;
-    acc.lng += remaining[i]!.lng;
-    acc.count++;
+    clusterMembers[assignments[i]!]!.push(remaining[i]!);
   }
+  const clusterCentroids = clusterMembers.map((m) => meanLatLng(m));
 
   const placesById = new Map(trip.places.map((p) => [p.id, p]));
   const anchors: ({ lat: number; lng: number } | null)[] = segments.map((dayIdxs) => {
     const firstDay = trip.days[dayIdxs[0]!];
     if (!firstDay) return null;
-    const anchorPlace = placesById.get(firstDay.baseStartId);
+    const anchorPlace =
+      (firstDay.baseEndId ? placesById.get(firstDay.baseEndId) : undefined) ?? placesById.get(firstDay.baseStartId);
     if (anchorPlace && Number.isFinite(anchorPlace.lat) && Number.isFinite(anchorPlace.lng)) {
       return { lat: anchorPlace.lat, lng: anchorPlace.lng };
     }
@@ -201,8 +208,8 @@ function assignPlacesToSegments(trip: Trip, segments: number[][]): Place[][] {
   // is always small (almost always 1, rarely 2-3), so this is exact enough.
   const pairs: { clusterIdx: number; segIdx: number; dist: number }[] = [];
   for (let c = 0; c < numSegments; c++) {
-    if (clusterAcc[c]!.count === 0) continue;
-    const centroid = { lat: clusterAcc[c]!.lat / clusterAcc[c]!.count, lng: clusterAcc[c]!.lng / clusterAcc[c]!.count };
+    const centroid = clusterCentroids[c];
+    if (!centroid) continue;
     for (let s = 0; s < numSegments; s++) {
       const anchor = anchors[s];
       const dist = anchor ? haversineKm(centroid.lat, centroid.lng, anchor.lat, anchor.lng) : Number.POSITIVE_INFINITY;
@@ -586,6 +593,11 @@ function assignedWorkloadMin(assigned: Place[], settings: TripSettings): number 
  * largest-remainder rounding so the nights sum exactly to `totalNights` and
  * every base keeps at least one night (design.md Decision 2). Returns a map
  * of base id -> nights.
+ *
+ * When `totalNights < bases.length` the "at least one night each" and "sum
+ * exactly to totalNights" guarantees cannot both hold, so an empty map is
+ * returned (the only caller, `buildSpeculativeStays`, already rejects that
+ * case up front).
  */
 export function calculateWorkloadNights(
   bases: Place[],
@@ -594,7 +606,7 @@ export function calculateWorkloadNights(
   settings: TripSettings,
 ): Map<string, number> {
   const result = new Map<string, number>();
-  if (bases.length === 0 || totalNights <= 0) return result;
+  if (bases.length === 0 || totalNights <= 0 || totalNights < bases.length) return result;
 
   const assigned: Place[][] = bases.map(() => []);
   for (const p of places) {

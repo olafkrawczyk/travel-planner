@@ -868,3 +868,64 @@ describe("orderBasesByRoute (TSP route ordering)", () => {
     expect(orderBasesByRoute([a], "A", settings)).toEqual([a]);
   });
 });
+
+describe("regression: segment anchor uses the hotel slept in (baseEndId), not the one just left", () => {
+  it("assigns each stay's nearby places to that stay across changeover days", () => {
+    const H = (id: string, km: number) =>
+      place({ id, name: id, lat: 0, lng: km * DEG_PER_KM, category: "hotel" });
+    const near = (tag: string, km: number) =>
+      [0, 1, 2].map((i) =>
+        place({ id: `${tag}${i}`, name: `${tag}${i}`, lat: 0.005 * i, lng: km * DEG_PER_KM + 0.005 }),
+      );
+    const t = trip({
+      places: [H("hA", 0), H("hB", 300), H("hC", 600), ...near("A", 0), ...near("B", 300), ...near("C", 600)],
+      days: [
+        { id: "d1", baseStartId: "hA", baseEndId: "hA" },
+        { id: "d2", baseStartId: "hA", baseEndId: "hB" },
+        { id: "d3", baseStartId: "hB", baseEndId: "hB" },
+        { id: "d4", baseStartId: "hB", baseEndId: "hC" },
+        { id: "d5", baseStartId: "hC", baseEndId: "hC" },
+      ],
+    });
+    const segs = recommendHotelAreas(t);
+    expect(segs.map((s) => s.dayIndices)).toEqual([[0], [1, 2], [3, 4]]);
+    expect(segs[0]!.candidates[0]!.label).toMatch(/^Near A/);
+    expect(segs[1]!.candidates[0]!.label).toMatch(/^Near B/);
+    expect(segs[2]!.candidates[0]!.label).toMatch(/^Near C/);
+  });
+});
+
+describe("regression: weightedGeometricMedian across the antimeridian", () => {
+  it("stays near lng 180 instead of collapsing toward lng 0", () => {
+    const m = weightedGeometricMedian([
+      { lat: -17, lng: 179.9, weight: 1 },
+      { lat: -17, lng: -179.9, weight: 1 },
+      { lat: -17.01, lng: 179.95, weight: 1 },
+    ]);
+    expect(m.lng >= -180 && m.lng < 180).toBe(true);
+    // Within ~15 km of the input points, not thousands.
+    expect(haversineKm(m.lat, m.lng, -17, 179.95)).toBeLessThan(15);
+  });
+});
+
+describe("regression: calculateWorkloadNights never over-allocates", () => {
+  const settings = trip({ places: [], days: [] }).settings;
+  const bases = [
+    place({ id: "b1", lat: 0, lng: 0, category: "hotel" }),
+    place({ id: "b2", lat: 0, lng: 2, category: "hotel" }),
+    place({ id: "b3", lat: 0, lng: 4, category: "hotel" }),
+  ];
+  const ps = [place({ lat: 0, lng: 0.001 }), place({ lat: 0, lng: 2.001 })];
+
+  it("sums to exactly totalNights or returns an empty map when there are fewer nights than bases", () => {
+    for (const n of [1, 2, 3, 4, 7]) {
+      const nights = calculateWorkloadNights(bases, ps, n, settings);
+      const sum = [...nights.values()].reduce((s, x) => s + x, 0);
+      if (n < bases.length) {
+        expect(nights.size).toBe(0);
+      } else {
+        expect(sum).toBe(n);
+      }
+    }
+  });
+});

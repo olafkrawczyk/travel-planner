@@ -64,3 +64,27 @@ describe("kMeans", () => {
     for (const c of assignments) expect(c).toBeGreaterThanOrEqual(0);
   });
 });
+
+describe("kMeans regressions", () => {
+  it("floors a non-integer k instead of crashing", () => {
+    const places = [0, 1, 2, 3, 4].map((i) => place({ id: `p${i}`, lat: i, lng: i }));
+    const a = kMeans(places, 2.5);
+    expect(a).toHaveLength(5);
+    for (const c of a) expect([0, 1]).toContain(c);
+    expect(kMeans(places, 2.5, { capacity: 3 })).toHaveLength(5);
+    expect(kMeans(places, 0.5)).toEqual([]);
+    expect(kMeans(places, Number.NaN)).toEqual([]);
+  });
+
+  it("averages longitudes across the antimeridian when updating centroids", () => {
+    // Cluster A straddles lng 180; cluster B sits at lng 60. With naive
+    // averaging A's centroid jumps to lng 0, after which A's own points are
+    // nearer B's centroid and the clustering collapses.
+    const a = [179.9, -179.9, 179.95, -179.95].map((lng, i) => place({ id: `a${i}`, lat: -17, lng }));
+    const b = [60, 60.01, 60.02].map((lng, i) => place({ id: `b${i}`, lat: -17, lng }));
+    const assignments = kMeans([...a, ...b], 2);
+    const aCluster = assignments[0]!;
+    expect(assignments.slice(0, 4).every((c) => c === aCluster)).toBe(true);
+    expect(assignments.slice(4).every((c) => c !== aCluster)).toBe(true);
+  });
+});

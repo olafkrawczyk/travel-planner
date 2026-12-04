@@ -157,7 +157,9 @@ describe("TravelMatrix", () => {
     });
 
     it("does NOT reject the same duration when it is honestly labelled as a driving profile (plausible for a car)", () => {
-      const t = trip({ places: [hakone, tokyoTower], days: [day({ id: "d1" })] });
+      // Car-available trip: a driving-profile duration is only ever used
+      // when the traveller actually has a car.
+      const t = trip({ places: [hakone, tokyoTower], days: [day({ id: "d1" })], settings: { carOnly: true } });
       const problem = buildProblem(
         t,
         [
@@ -189,7 +191,11 @@ describe("TravelMatrix", () => {
     it("labels a non-walking profile (e.g. a self-hosted 'driving' profile) as car (or transit), and names the real profile", () => {
       const a = place({ lat: 0, lng: 0, id: "a" });
       const b = place({ lat: 0, lng: 0.1, id: "b" });
-      const problem = buildProblem(trip({ places: [a, b], days: [day({ id: "d1" })] }), [[0, 30], [30, 0]], "driving");
+      const problem = buildProblem(
+        trip({ places: [a, b], days: [day({ id: "d1" })], settings: { carOnly: true } }),
+        [[0, 30], [30, 0]],
+        "driving",
+      );
       const entry = problem.matrix.get("a", "b");
       expect(entry.source).toBe("api");
       expect(entry.mode).toBe("car");
@@ -538,5 +544,57 @@ describe("a trip persisted before the regional-rail settings existed still parse
 
     const problem = buildProblem(parsed);
     expect(problem.matrix.get("baseA", "p1").minutes).toBeGreaterThan(0);
+  });
+});
+
+describe("car-free API resolution regressions", () => {
+  it("does not accept an OSRM foot duration beyond walkMaxKm; uses the transit heuristic instead", () => {
+    const a = place({ id: "a", lat: 0, lng: 0 });
+    const b = place({ id: "b", lat: 0, lng: 10 * DEG_PER_KM });
+    const t = trip({ places: [a, b], days: [day({ id: "d1", baseStartId: "a", baseEndId: "a" })] });
+    const heuristic = buildProblem(t).matrix.get("a", "b");
+    const entry = buildProblem(t, [[0, 130], [130, 0]], "foot").matrix.get("a", "b");
+    expect(entry.mode).toBe("transit");
+    expect(entry.source).toBe("heuristic");
+    expect(entry.minutes).toBe(heuristic.minutes);
+  });
+
+  it("does not accept an in-range OSRM foot duration that is slower than transit", () => {
+    // ~1.1 km great-circle (1.44 km detour-adjusted, within walkMaxKm).
+    // Transit heuristic: (12 + 1.44/18*60) * 1.15 ~= 19.3 min.
+    const a = place({ id: "a", lat: 0, lng: 0 });
+    const b = place({ id: "b", lat: 0, lng: 0.01 });
+    const t = trip({ places: [a, b], days: [day({ id: "d1" })] });
+    const entry = buildProblem(t, [[0, 40], [40, 0]], "foot").matrix.get("a", "b");
+    expect(entry.mode).toBe("transit");
+    expect(entry.minutes).toBeLessThan(40);
+    // A faster in-range walk is still used.
+    const fast = buildProblem(t, [[0, 15], [15, 0]], "foot").matrix.get("a", "b");
+    expect(fast).toMatchObject({ source: "api", mode: "walk", minutes: 15 });
+  });
+
+  it("never returns car mode from a driving-profile API on a car-free day", () => {
+    const a = place({ lat: 0, lng: 0, id: "a" });
+    const b = place({ lat: 0, lng: 0.1, id: "b" });
+    const t = trip({ places: [a, b], days: [day({ id: "d1" })] });
+    const entry = buildProblem(t, [[0, 30], [30, 0]], "driving").matrix.get("a", "b");
+    expect(entry.mode).not.toBe("car");
+    expect(entry.source).toBe("heuristic");
+    expect(entry.explanation).toContain("driving");
+  });
+
+  it("rejects a zero API duration between distinct points (car-free and car days)", () => {
+    const a = place({ id: "a", lat: 0, lng: 0 });
+    const b = place({ id: "b", lat: 0, lng: 0.8 * DEG_PER_KM });
+    const free = buildProblem(trip({ places: [a, b], days: [day({ id: "d1" })] }), [[0, 0], [0, 0]], "foot");
+    expect(free.matrix.get("a", "b").source).toBe("heuristic");
+    expect(free.matrix.get("a", "b").minutes).toBeGreaterThan(0);
+    const car = buildProblem(
+      trip({ places: [a, b], days: [day({ id: "d1" })], settings: { carOnly: true } }),
+      [[0, 0], [0, 0]],
+      "driving",
+    );
+    expect(car.matrix.get("a", "b").source).toBe("heuristic");
+    expect(car.matrix.get("a", "b").minutes).toBeGreaterThan(0);
   });
 });
