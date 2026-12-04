@@ -154,27 +154,36 @@ export function App() {
     void init();
   }, [init]);
 
-  // Share-by-URL boot (task 2.1): open a trip passed in the #trip= fragment.
+  // Share-by-URL (task 2.1): open a trip passed in the #trip= fragment — at
+  // boot, and also when the fragment changes later (a share link pasted into
+  // a tab that already has the app open only changes the hash, no reload).
   useEffect(() => {
-    const hash = window.location.hash;
-    if (!hash.startsWith(FRAGMENT_PREFIX)) return;
-    // Strip the fragment immediately so a refresh can never re-import duplicates.
-    window.history.replaceState(null, "", window.location.pathname + window.location.search);
-    void (async () => {
-      try {
-        const json = await decodeTrip(hash);
-        // Fresh local id: importing the same link twice (or in the source
-        // browser) must never overwrite the existing trip. decodeTrip already
-        // guarantees JSON, so this parse cannot throw.
-        const trip = JSON.parse(json) as Record<string, unknown>;
-        trip.id = newTripId();
-        // importTripJson validates against the schema (same as file import).
-        const ok = await importTripJson(JSON.stringify(trip));
-        setToast(ok ? "Shared trip imported" : "Could not import shared trip — invalid trip data");
-      } catch (e) {
-        setToast(describeShareOpenError(e));
-      }
-    })();
+    function openSharedFromHash() {
+      const hash = window.location.hash;
+      if (!hash.startsWith(FRAGMENT_PREFIX)) return;
+      // Strip the fragment immediately so a refresh can never re-import duplicates.
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      void (async () => {
+        try {
+          const json = await decodeTrip(hash);
+          // Fresh local id: importing the same link twice (or in the source
+          // browser) must never overwrite the existing trip. decodeTrip already
+          // guarantees JSON, so this parse cannot throw.
+          const trip = JSON.parse(json) as Record<string, unknown>;
+          trip.id = newTripId();
+          // importTripJson validates against the schema (same as file import).
+          const ok = await importTripJson(JSON.stringify(trip));
+          // On success importTripJson already toasts ("Trip imported as a
+          // new copy"); every toast write is shown now, so don't add a second.
+          if (!ok) setToast("Could not import shared trip — invalid trip data");
+        } catch (e) {
+          setToast(describeShareOpenError(e));
+        }
+      })();
+    }
+    openSharedFromHash();
+    window.addEventListener("hashchange", openSharedFromHash);
+    return () => window.removeEventListener("hashchange", openSharedFromHash);
   }, [importTripJson, setToast]);
 
   // Keyboard shortcuts: undo/redo across all edits + hidden dev panel (task 9.3, 10.2).

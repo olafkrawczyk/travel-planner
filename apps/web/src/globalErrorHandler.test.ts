@@ -3,6 +3,7 @@ import {
   ERROR_TOAST_THROTTLE_MS,
   errorDedupKey,
   formatGlobalErrorToast,
+  isOwnAppError,
   shouldSurfaceError,
   type CaughtError,
 } from "./globalErrorHandler";
@@ -102,5 +103,70 @@ describe("shouldSurfaceError", () => {
     const seen = new Map([[errorDedupKey(err), 1_000]]);
     expect(shouldSurfaceError(err, seen, 1_500, 1_000).surface).toBe(false);
     expect(shouldSurfaceError(err, seen, 2_001, 1_000).surface).toBe(true);
+  });
+});
+
+describe("isOwnAppError (ignore errors from browser extensions / injected scripts)", () => {
+  const origin = "https://planner.example";
+
+  it("keeps errors thrown from the app's own bundle", () => {
+    expect(isOwnAppError({ filename: `${origin}/assets/index-abc.js`, stack: undefined }, origin)).toBe(true);
+    expect(
+      isOwnAppError({ filename: "", stack: `TypeError: x\n    at f (${origin}/assets/index-abc.js:1:2)` }, origin),
+    ).toBe(true);
+  });
+
+  it("ignores a wallet in-app browser's injected script (no filename, no app frames)", () => {
+    // Real report: "undefined is not an object (evaluating
+    // 'window.ethereum.selectedAddress = undefined')" — injected by a crypto
+    // wallet extension / in-app browser, not by this app.
+    expect(isOwnAppError({ filename: "", stack: undefined }, origin)).toBe(false);
+    expect(isOwnAppError({ filename: undefined, stack: "global code@\nevaluateJavaScript@[native code]" }, origin)).toBe(false);
+  });
+
+  it("ignores an injected inline script, which reports the page URL as its source", () => {
+    const page = `${origin}/#trip=abc`;
+    expect(isOwnAppError({ filename: `${origin}/`, stack: undefined }, origin, page)).toBe(false);
+    expect(
+      isOwnAppError(
+        { filename: `${origin}/`, stack: `TypeError: Cannot set properties of undefined\n    at ${origin}/:1:33` },
+        origin,
+        page,
+      ),
+    ).toBe(false);
+    // Safari-style frame
+    expect(isOwnAppError({ filename: "", stack: `global code@${origin}/:1:33` }, origin, page)).toBe(false);
+    // ...but a real bundle frame still counts, Chrome and Safari style.
+    expect(isOwnAppError({ filename: `${origin}/`, stack: `x\n    at f (${origin}/assets/index-abc.js:1:2)` }, origin, page)).toBe(true);
+    expect(isOwnAppError({ filename: "", stack: `f@${origin}/assets/index-abc.js:1:2` }, origin, page)).toBe(true);
+  });
+
+  it("keeps errors from the solver worker blob on our origin", () => {
+    expect(isOwnAppError({ filename: "", stack: `f@blob:${origin}/1234-5678:1:2` }, origin, `${origin}/`)).toBe(true);
+  });
+
+  it("ignores errors from extension URLs and other origins", () => {
+    for (const filename of [
+      "chrome-extension://abc/inpage.js",
+      "moz-extension://abc/inpage.js",
+      "safari-web-extension://abc/content.js",
+      "webkit-masked-url://hidden/",
+      "https://cdn.other.example/x.js",
+    ]) {
+      expect(isOwnAppError({ filename, stack: undefined }, origin)).toBe(false);
+    }
+  });
+
+  it("keeps a rejection with no stack at all (can't attribute it — err on surfacing)", () => {
+    expect(isOwnAppError({ filename: undefined, stack: undefined, rejection: true }, origin)).toBe(true);
+  });
+
+  it("ignores a rejection whose stack points only at an extension", () => {
+    expect(
+      isOwnAppError(
+        { filename: undefined, stack: "Error: x\n    at chrome-extension://abc/inpage.js:1:1", rejection: true },
+        origin,
+      ),
+    ).toBe(false);
   });
 });
