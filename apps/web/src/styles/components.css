@@ -632,3 +632,15 @@ button.toast-dismiss:hover:not(:disabled) {
   margin: 0;
   max-width: 400px;
 }
+
+/* Live-share sync indicator (SyncBadge). */
+.sync-badge { white-space: nowrap; font-size: var(--text-xs); }
+.sync-badge.sync-offline,
+.sync-badge.sync-outdated { color: var(--danger); font-weight: 600; }
+button.sync-badge {
+  background: transparent;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  text-decoration: underline;
+}

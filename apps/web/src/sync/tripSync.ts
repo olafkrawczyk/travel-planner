@@ -18,7 +18,7 @@ export type SyncStatus = "synced" | "syncing" | "offline" | "outdated";
 export interface EventSourceLike {
   /** 0 connecting, 1 open, 2 closed (the browser gave up — we must reopen). */
   readonly readyState: number;
-  addEventListener(type: "hello" | "update" | "open" | "error", fn: (e: { data?: string }) => void): void;
+  addEventListener(type: "hello" | "update" | "ping" | "open" | "error", fn: (e: { data?: string }) => void): void;
   close(): void;
 }
 
@@ -48,6 +48,8 @@ export const SYNC_NOTICES = {
 const RECONNECT_MIN_MS = 5_000;
 const RECONNECT_MAX_MS = 60_000;
 const SERVER_ERROR_RETRY_MS = 10_000;
+/** Server pings every ~25 s; silence this long means a half-open connection. */
+const STALL_MS = 65_000;
 
 export class TripSync {
   private localId = "";
@@ -68,6 +70,7 @@ export class TripSync {
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectDelay = RECONNECT_MIN_MS;
+  private watchdog: ReturnType<typeof setTimeout> | null = null;
   private status: SyncStatus | null = null;
 
   constructor(private deps: TripSyncDeps) {}
@@ -89,8 +92,8 @@ export class TripSync {
     this.active = false;
     this.es?.close();
     this.es = null;
-    for (const t of [this.flushTimer, this.retryTimer, this.reconnectTimer]) if (t) clearTimeout(t);
-    this.flushTimer = this.retryTimer = this.reconnectTimer = null;
+    for (const t of [this.flushTimer, this.retryTimer, this.reconnectTimer, this.watchdog]) if (t) clearTimeout(t);
+    this.flushTimer = this.retryTimer = this.reconnectTimer = this.watchdog = null;
     this.pending = null;
     this.inFlight = false;
     this.remoteRev = 0;
@@ -197,8 +200,17 @@ export class TripSync {
   private open(): void {
     const es = this.deps.openEvents(this.deps.api.eventsUrl(this.shareId));
     this.es = es;
-    es.addEventListener("hello", (e) => void this.onHello(e.data));
-    es.addEventListener("update", (e) => void this.onUpdate(e.data));
+    this.armWatchdog(es);
+    es.addEventListener("open", () => this.armWatchdog(es));
+    es.addEventListener("ping", () => this.armWatchdog(es));
+    es.addEventListener("hello", (e) => {
+      this.armWatchdog(es);
+      void this.onHello(e.data);
+    });
+    es.addEventListener("update", (e) => {
+      this.armWatchdog(es);
+      void this.onUpdate(e.data);
+    });
     es.addEventListener("error", () => {
       if (!this.active || this.es !== es) return;
       if (!this.outdated) this.setStatus("offline");
@@ -206,6 +218,18 @@ export class TripSync {
       // on a non-200 answer (e.g. nginx 502 while the api restarts).
       if (es.readyState === 2) this.scheduleReconnect();
     });
+  }
+
+  /** Reopen the stream if it goes silent (e.g. a proxy or network keeps a dead connection open). */
+  private armWatchdog(es: EventSourceLike): void {
+    if (this.watchdog) clearTimeout(this.watchdog);
+    this.watchdog = setTimeout(() => {
+      this.watchdog = null;
+      if (!this.active || this.es !== es) return;
+      if (!this.outdated) this.setStatus("offline");
+      es.close();
+      this.open();
+    }, STALL_MS);
   }
 
   private scheduleReconnect(): void {

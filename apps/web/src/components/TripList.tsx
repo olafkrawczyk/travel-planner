@@ -6,7 +6,7 @@ import { warsawSample } from "../samples/warsaw";
 import { tokyoHakoneSample } from "../samples/tokyo-hakone";
 import { tokyoGrandSample } from "../samples/tokyo-grand";
 import { tokyoCustomSample } from "../samples/tokyo-custom";
-import { downloadJson, shareTrip } from "../share";
+import { downloadJson } from "../share";
 import { icelandRingSample } from "../samples/iceland-ring";
 
 import { tokyoKawaguchiSample } from "../samples/tokyo-kawaguchi";
@@ -252,6 +252,7 @@ export function TripList() {
   const openTrip = useStore((s) => s.openTrip);
   const deleteTrip = useStore((s) => s.deleteTrip);
   const exportTripJson = useStore((s) => s.exportTripJson);
+  const shareTripLive = useStore((s) => s.shareTripLive);
   const importTripJson = useStore((s) => s.importTripJson);
   const setToast = useStore((s) => s.setToast);
   const loadSampleTrip = useStore((s) => s.loadSampleTrip);
@@ -290,11 +291,9 @@ export function TripList() {
     downloadJson(json, `${tripName.replace(/[^\w-]+/g, "_")}.json`);
   }
 
-  /** Copy a share link (or fall back to a file download) — task 2.2. */
-  async function handleShare(id: string, tripName: string) {
-    const json = await exportTripJson(id);
-    if (!json) return;
-    setToast(await shareTrip(json, tripName));
+  /** Share live (server copy + link); falls back to the snapshot link. */
+  async function handleShare(id: string, _tripName: string) {
+    setToast(await shareTripLive(id));
   }
 
   async function handleImportFile(file: File) {

@@ -7,7 +7,7 @@ import { DevPanel } from "./components/DevPanel";
 import { LiveRegion } from "./components/LiveRegion";
 import { ToastStack } from "./components/ToastStack";
 import { ErrorBoundary, CrashFallbackShell, type CrashFallbackProps } from "./components/ErrorBoundary";
-import { decodeTrip, downloadJson, FRAGMENT_PREFIX, ShareError, type ShareErrorCode } from "./share";
+import { decodeTrip, downloadJson, FRAGMENT_PREFIX, parseShareHash, ShareError, type ShareErrorCode } from "./share";
 
 /** Plain-language cause for each typed `ShareError` code (P2 #6) — share.ts
  *  already classifies exactly why a share link failed to open; this maps
@@ -26,6 +26,20 @@ const SHARE_OPEN_ERROR_COPY: Record<ShareErrorCode, string> = {
  *  `ShareError`s get their specific plain-language cause; anything else
  *  (e.g. `importTripJson`'s schema validation, downstream of a successful
  *  decode) gets an honest generic fallback rather than a raw stack/message. */
+/** Live-share links (`#share=<uuid>`): open the shared trip and strip the
+ *  hash so a refresh doesn't re-run it. Returns whether the hash was one. */
+export function openLiveShareFromHash(
+  hash: string,
+  openSharedLink: (shareId: string) => Promise<void>,
+  clearHash: () => void,
+): boolean {
+  const shareId = parseShareHash(hash);
+  if (!shareId) return false;
+  clearHash();
+  void openSharedLink(shareId);
+  return true;
+}
+
 export function describeShareOpenError(e: unknown): string {
   if (e instanceof ShareError) return `Could not open shared trip: ${SHARE_OPEN_ERROR_COPY[e.code]}`;
   return "Could not open shared trip — the link may be corrupted or out of date.";
@@ -149,6 +163,7 @@ export function App() {
   const regenerate = useStore((s) => s.regenerate);
   const toggleDevPanel = useStore((s) => s.toggleDevPanel);
   const importTripJson = useStore((s) => s.importTripJson);
+  const openSharedLink = useStore((s) => s.openSharedLink);
 
   useEffect(() => {
     void init();
@@ -160,6 +175,9 @@ export function App() {
   useEffect(() => {
     function openSharedFromHash() {
       const hash = window.location.hash;
+      const clearHash = () =>
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      if (openLiveShareFromHash(hash, openSharedLink, clearHash)) return;
       if (!hash.startsWith(FRAGMENT_PREFIX)) return;
       // Strip the fragment immediately so a refresh can never re-import duplicates.
       window.history.replaceState(null, "", window.location.pathname + window.location.search);
@@ -184,7 +202,7 @@ export function App() {
     openSharedFromHash();
     window.addEventListener("hashchange", openSharedFromHash);
     return () => window.removeEventListener("hashchange", openSharedFromHash);
-  }, [importTripJson, setToast]);
+  }, [importTripJson, openSharedLink, setToast]);
 
   // Keyboard shortcuts: undo/redo across all edits + hidden dev panel (task 9.3, 10.2).
   useEffect(() => {

@@ -13,7 +13,7 @@ import { Timeline } from "./Timeline";
 import { DayStrip } from "./DayStrip";
 import { StaysPanel } from "./StaysPanel";
 import { PlaceEditor } from "./PlaceEditor";
-import { shareTrip } from "../share";
+import { SyncBadge } from "./SyncBadge";
 import { formatDuration } from "../format";
 
 export { formatDuration };
@@ -112,7 +112,7 @@ export function TripScreen() {
   const redo = useStore((s) => s.redo);
   const regenerate = useStore((s) => s.regenerate);
   const closeTrip = useStore((s) => s.closeTrip);
-  const exportTripJson = useStore((s) => s.exportTripJson);
+  const shareTripLive = useStore((s) => s.shareTripLive);
   const setToast = useStore((s) => s.setToast);
   const editingPlaceId = useStore((s) => s.editingPlaceId);
 
@@ -142,11 +142,9 @@ export function TripScreen() {
   const stats = itinerary?.stats;
   const scoreInfo = stats ? formatScore(stats.score) : null;
 
-  /** Copy a share link (or fall back to a file download) — task 2.2. */
+  /** Share live (server copy + link); falls back to the snapshot link. */
   async function handleShare() {
-    const json = await exportTripJson(trip!.id);
-    if (!json) return;
-    setToast(await shareTrip(json, trip!.name));
+    setToast(await shareTripLive(trip!.id));
   }
 
   /** Pointer-driven bottom-sheet resize (touch + mouse); see `sheetVh` above. */
@@ -226,6 +224,7 @@ export function TripScreen() {
                 : `Saved ${formatHHMM(savedAt)}`}
           </span>
         )}
+        <SyncBadge />
 
         <div className="trip-actions">
           <div className="mode-toggle" role="radiogroup" aria-label="Travel mode">

@@ -271,6 +271,21 @@ describe("TripSync reconnect and errors", () => {
     expect(first.closed).toBe(true);
   });
 
+  it("reopens a silent stream after the watchdog window (half-open connection)", async () => {
+    const t = setup();
+    t.sync.start(LOCAL, SHARE);
+    await tick();
+    t.es().emit("hello", { rev: 1 });
+    await tick();
+    await vi.advanceTimersByTimeAsync(60_000);
+    t.es().emit("ping", {});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(t.sources.length).toBe(1); // pings keep it alive
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(t.sources.length).toBe(2);
+    expect(t.sources[0]!.closed).toBe(true);
+  });
+
   it("429 shows the rate-limit notice and retries the newest trip after Retry-After", async () => {
     const t = setup();
     t.api.save.mockRejectedValueOnce(new ApiError(429, "rate-limited", 3));

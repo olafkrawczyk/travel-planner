@@ -135,7 +135,8 @@ export function createApp({ config, store, hub, limiters }: AppDeps): Hono {
           await stream.sleep(config.heartbeatMs);
           if (stream.aborted || stream.closed) break;
           store.touch(id);
-          await stream.write(": ping\n\n");
+          // A real event (not an SSE comment) so clients can detect a dead stream.
+          await stream.writeSSE({ event: "ping", data: "{}" });
         }
       } finally {
         off();

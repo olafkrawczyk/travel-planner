@@ -17,6 +17,8 @@ export function LiveRegion() {
   const itinerary = useStore((s) => s.itinerary);
   const saveState = useStore((s) => s.saveState);
   const toasts = useStore((s) => s.toasts);
+  const syncStatus = useStore((s) => s.syncStatus);
+  const lastSyncStatus = useRef(syncStatus);
 
   const [polite, setPolite] = useState("");
   const [assertive, setAssertive] = useState("");
@@ -45,6 +47,15 @@ export function LiveRegion() {
       lastSaveState.current = saveState;
     }
   }, [saveState]);
+
+  // Live-share sync status (only the transitions worth hearing about).
+  useEffect(() => {
+    if (syncStatus !== lastSyncStatus.current) {
+      if (syncStatus === "offline") setPolite("Offline — changes not synced yet");
+      else if (syncStatus === "synced" && lastSyncStatus.current === "offline") setPolite("Back online — changes synced");
+      lastSyncStatus.current = syncStatus;
+    }
+  }, [syncStatus]);
 
   // Toasts: every entry gets announced once, at the priority its `kind` calls for.
   useEffect(() => {

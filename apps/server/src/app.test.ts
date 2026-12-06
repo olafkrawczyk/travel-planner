@@ -152,6 +152,18 @@ describe("trips API", () => {
     await first.body?.cancel().catch(() => {});
   });
 
+  it("events stream sends a ping event every heartbeat", async () => {
+    const { app, json } = setup({ heartbeatMs: 20 });
+    await json("POST", "/api/trips", { id: ID, trip: testTrip() });
+    const ac = new AbortController();
+    const res = await app.request(`/api/trips/${ID}/events`, { signal: ac.signal });
+    const reader = res.body!.getReader();
+    const got = await readUntil(reader, "event: ping");
+    expect(got).toContain("event: ping");
+    ac.abort();
+    await reader.cancel().catch(() => {});
+  });
+
   it("events on unknown trip → 404", async () => {
     const { app } = setup();
     const res = await app.request(`/api/trips/${ID}/events`);

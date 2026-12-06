@@ -63,3 +63,25 @@ describe("isEditableTarget (global shortcuts skip text editing)", () => {
     expect(isEditableTarget({})).toBe(false);
   });
 });
+
+describe("openLiveShareFromHash", () => {
+  const UUID = "11111111-1111-4111-8111-111111111111";
+
+  it("a #share=<uuid> hash calls openSharedLink with the uuid and strips the hash", async () => {
+    const { openLiveShareFromHash } = await import("./App");
+    const opened: string[] = [];
+    let cleared = 0;
+    const handled = openLiveShareFromHash(`#share=${UUID}`, async (id) => void opened.push(id), () => cleared++);
+    expect(handled).toBe(true);
+    expect(opened).toEqual([UUID]);
+    expect(cleared).toBe(1);
+  });
+
+  it("an invalid #share= hash is ignored", async () => {
+    const { openLiveShareFromHash } = await import("./App");
+    const opened: string[] = [];
+    expect(openLiveShareFromHash("#share=not-a-uuid", async (id) => void opened.push(id), () => {})).toBe(false);
+    expect(openLiveShareFromHash("#trip=abc", async (id) => void opened.push(id), () => {})).toBe(false);
+    expect(opened).toEqual([]);
+  });
+});
