@@ -5,6 +5,7 @@
     { "path": "packages/geo" },
     { "path": "packages/solver" },
     { "path": "packages/storage" },
-    { "path": "apps/web" }
+    { "path": "apps/web" },
+    { "path": "apps/server" }
   ]
 }
