@@ -87,6 +87,7 @@ function setup(meta: SyncMeta = { shareId: SHARE, remoteRev: 1, pendingPush: fal
     },
     onRemoteTrip: async (t, rev) => {
       remote.push([t, rev]);
+      return true;
     },
     onStatus: (s) => statuses.push(s),
     onNotice: (m) => notices.push(m),
@@ -211,6 +212,19 @@ describe("TripSync inbound", () => {
     expect(t.remote[0]![1]).toBe(2);
   });
 
+  it("a remote trip the store declines does not advance remoteRev (our next push reports the conflict)", async () => {
+    const t = setup();
+    const declining = new TripSync({ ...(t.sync as unknown as { deps: ConstructorParameters<typeof TripSync>[0] }).deps, onRemoteTrip: async () => false });
+    declining.start(LOCAL, SHARE);
+    await tick();
+    t.es().emit("update", { rev: 2, trip: trip("theirs"), clientId: "other" });
+    await tick();
+    declining.localSaved(trip("mine"));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(t.api.save).toHaveBeenLastCalledWith(SHARE, { trip: trip("mine"), baseRev: 1, clientId: "me" });
+    declining.stop();
+  });
+
   it("inbound trip with a newer schemaVersion sets outdated instead of applying", async () => {
     const t = setup();
     t.sync.start(LOCAL, SHARE);
@@ -284,6 +298,21 @@ describe("TripSync reconnect and errors", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(t.sources.length).toBe(2);
     expect(t.sources[0]!.closed).toBe(true);
+  });
+
+  it("a stream refused because the share expired unlinks it instead of staying offline", async () => {
+    const t = setup();
+    t.api.get.mockRejectedValueOnce(new ApiError(404, "not-found"));
+    t.sync.start(LOCAL, SHARE);
+    await tick();
+    const es = t.es();
+    es.readyState = 2; // server answered 404 to the events request
+    es.emit("error");
+    await tick();
+    expect(t.repo.unlinkShare).toHaveBeenCalledWith(LOCAL);
+    expect(t.onUnlinked).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(t.sources.length).toBe(1); // no reconnect loop
   });
 
   it("429 shows the rate-limit notice and retries the newest trip after Retry-After", async () => {

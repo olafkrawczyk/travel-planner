@@ -332,14 +332,34 @@ describe("LocalRepository share sync metadata", () => {
 
   it("applyRemote writes the trip, bumps rev without conflict, clears pendingPush", async () => {
     await repo.put(sampleTrip()); // local rev 1
+    await repo.put(sampleTrip()); // local rev 2 (before sharing, so not pending)
     await repo.linkShare("trip_1", SHARE, 1);
-    await repo.put(sampleTrip()); // local rev 2, pendingPush
     const localRev = await repo.applyRemote({ ...sampleTrip(), name: "Remote" }, 7);
     expect(localRev).toBe(3);
     const row = await repo.getWithRevision("trip_1");
     expect(row?.rev).toBe(3);
     expect(row?.trip.name).toBe("Remote");
     expect(await repo.getSyncMeta("trip_1")).toEqual({ shareId: SHARE, remoteRev: 7, pendingPush: false });
+  });
+
+  it("applyRemote skips the write when this browser has an unpushed edit", async () => {
+    await repo.put(sampleTrip());
+    await repo.linkShare("trip_1", SHARE, 1);
+    await repo.put({ ...sampleTrip(), name: "Newer local" }); // rev 2, pendingPush
+    expect(await repo.applyRemote({ ...sampleTrip(), name: "Older remote" }, 2)).toBeNull();
+    const row = await repo.getWithRevision("trip_1");
+    expect(row?.trip.name).toBe("Newer local");
+    expect(row?.rev).toBe(2);
+    expect((await repo.getSyncMeta("trip_1"))?.pendingPush).toBe(true);
+  });
+
+  it("applyRemote skips (no rev bump) when the row already has that server revision", async () => {
+    await repo.put(sampleTrip()); // rev 1
+    await repo.linkShare("trip_1", SHARE, 1);
+    await repo.put({ ...sampleTrip(), name: "Pushed" }); // rev 2
+    await repo.markPushed("trip_1", 4); // another tab in this browser pushed it as server rev 4
+    expect(await repo.applyRemote({ ...sampleTrip(), name: "Pushed" }, 4)).toBeNull();
+    expect((await repo.getWithRevision("trip_1"))?.rev).toBe(2);
   });
 
   it("findByShareId returns the linked trip; unlinkShare removes it from lookup", async () => {

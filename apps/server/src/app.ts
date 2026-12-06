@@ -127,7 +127,22 @@ export function createApp({ config, store, hub, limiters }: AppDeps): Hono {
       return err(c, 429, "too-many-streams");
     }
     const res = streamSSE(c, async (stream) => {
-      send = (event, data) => void stream.writeSSE({ event, data: JSON.stringify(data) });
+      // Writes resolve only as the client reads; a client that stops reading
+      // would otherwise make every update pile up in server memory.
+      let queuedBytes = 0;
+      send = (event, data) => {
+        if (stream.aborted || stream.closed) return;
+        const payload = JSON.stringify(data);
+        queuedBytes += payload.length;
+        if (queuedBytes > config.sseMaxQueuedBytes) {
+          off();
+          void stream.abort();
+          return;
+        }
+        void stream.writeSSE({ event, data: payload }).finally(() => {
+          queuedBytes -= payload.length;
+        });
+      };
       stream.onAbort(off);
       try {
         await stream.writeSSE({ event: "hello", data: JSON.stringify({ rev: row.rev }) });

@@ -164,6 +164,22 @@ describe("trips API", () => {
     await reader.cancel().catch(() => {});
   });
 
+  it("drops a stream whose client stops reading once its queue exceeds the cap", async () => {
+    const { app, json, hub } = setup({ sseMaxQueuedBytes: 2_000 });
+    await json("POST", "/api/trips", { id: ID, trip: testTrip() });
+    const ac = new AbortController();
+    const res = await app.request(`/api/trips/${ID}/events`, { signal: ac.signal });
+    const reader = res.body!.getReader();
+    await readUntil(reader, "event: hello"); // then never read again
+    expect(hub.size()).toBe(1);
+    for (let i = 0; i < 5; i++) {
+      await json("POST", `/api/trips/${ID}`, { trip: testTrip("x".repeat(800)), baseRev: i + 1, clientId: "c" });
+    }
+    expect(hub.size()).toBe(0);
+    ac.abort();
+    await reader.cancel().catch(() => {});
+  });
+
   it("events on unknown trip → 404", async () => {
     const { app } = setup();
     const res = await app.request(`/api/trips/${ID}/events`);

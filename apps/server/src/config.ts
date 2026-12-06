@@ -11,6 +11,8 @@ export interface Config {
   sseMaxPerIp: number;
   sseMaxPerTrip: number;
   sseMaxTotal: number;
+  /** Unread bytes queued for one SSE client before it is dropped. */
+  sseMaxQueuedBytes: number;
   retentionDays: number;
   heartbeatMs: number;
 }
@@ -36,6 +38,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     sseMaxPerIp: num(env, "SSE_MAX_PER_IP", 10),
     sseMaxPerTrip: num(env, "SSE_MAX_PER_TRIP", 50),
     sseMaxTotal: num(env, "SSE_MAX_TOTAL", 1000),
+    sseMaxQueuedBytes: num(env, "SSE_MAX_QUEUED_BYTES", 5_000_000),
     retentionDays: num(env, "RETENTION_DAYS", 180),
     heartbeatMs: num(env, "HEARTBEAT_MS", 25_000),
   };

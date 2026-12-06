@@ -28,8 +28,10 @@ export interface TripSyncDeps {
   openEvents: (url: string) => EventSourceLike;
   /** Random per tab; lets us drop the server's echo of our own saves. */
   clientId: string;
-  /** Apply a collaborator's trip (the store persists it and updates the UI). */
-  onRemoteTrip: (trip: Trip, remoteRev: number) => Promise<void>;
+  /** Apply a collaborator's trip (the store persists it and updates the UI).
+   *  Resolves false when the store declined it because a local edit is in
+   *  progress — that edit will be pushed and win. */
+  onRemoteTrip: (trip: Trip, remoteRev: number) => Promise<boolean>;
   onStatus: (s: SyncStatus) => void;
   onNotice: (message: string) => void;
   /** The server no longer has this share (expired); the link was removed. */
@@ -216,8 +218,22 @@ export class TripSync {
       if (!this.outdated) this.setStatus("offline");
       // EventSource retries by itself on network drops, but gives up for good
       // on a non-200 answer (e.g. nginx 502 while the api restarts).
-      if (es.readyState === 2) this.scheduleReconnect();
+      if (es.readyState === 2) {
+        this.scheduleReconnect();
+        void this.checkStillShared();
+      }
     });
+  }
+
+  /** The stream was refused for good: if the share expired (404), unlink it
+   *  instead of retrying and showing "offline" forever. */
+  private async checkStillShared(): Promise<void> {
+    const session = this.localId;
+    try {
+      await this.deps.api.get(this.shareId);
+    } catch (e) {
+      if (this.active && session === this.localId && e instanceof ApiError && e.status === 404) await this.unlink();
+    }
   }
 
   /** Reopen the stream if it goes silent (e.g. a proxy or network keeps a dead connection open). */
@@ -306,8 +322,9 @@ export class TripSync {
     } catch {
       return; // the server validates every write; an unparseable trip is ignored
     }
-    this.remoteRev = rev;
-    await this.deps.onRemoteTrip(trip, rev);
+    const applied = await this.deps.onRemoteTrip(trip, rev);
+    // Declined → keep the old remoteRev so our next push reports the conflict.
+    if (applied) this.remoteRev = Math.max(this.remoteRev, rev);
     if (this.active && !this.hasLocalWork()) this.setStatus("synced");
   }
 

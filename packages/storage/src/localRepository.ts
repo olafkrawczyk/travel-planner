@@ -144,10 +144,13 @@ export class LocalRepository implements TripRepository {
     await this.trips.update(id, { remoteRev, pendingPush: false });
   }
 
-  async applyRemote(trip: Trip, remoteRev: number): Promise<number> {
+  async applyRemote(trip: Trip, remoteRev: number): Promise<number | null> {
     const valid = parseTrip(trip);
     return this.db.transaction("rw", this.trips, async () => {
       const existing = await this.trips.get(valid.id);
+      // Another tab in this browser has an unpushed edit (it will win), or
+      // already stored this server revision itself: leave the row alone.
+      if (existing?.pendingPush || (existing?.remoteRev ?? 0) >= remoteRev) return null;
       const rev = (existing?.rev ?? 0) + 1;
       await this.trips.put({
         id: valid.id,

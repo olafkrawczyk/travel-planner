@@ -109,7 +109,10 @@ export interface TripRepository {
    * Store a trip received from the server. `trip.id` must be the LOCAL id.
    * No `expectedRev` check (a remote apply is never a cross-tab clobber);
    * bumps the local revision, sets `remoteRev`, clears pendingPush, keeps
-   * the share link. Returns the new local revision.
+   * the share link. Returns the new local revision, or null when the write
+   * was skipped because the row has an unpushed local edit (pendingPush) or
+   * already holds this server revision (another tab here pushed it) — the
+   * caller should then show the stored copy instead.
    */
-  applyRemote(trip: Trip, remoteRev: number): Promise<number>;
+  applyRemote(trip: Trip, remoteRev: number): Promise<number | null>;
 }

@@ -667,8 +667,17 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
    * trip yet at the time this runs).
    */
   let persistPromise = Promise.resolve();
+  /** Live share: saves of the synced trip still running, and a counter of
+   *  every such save started — a remote update must never land over them. */
+  let syncedPersistsInFlight = 0;
+  let syncedEditSeq = 0;
 
   async function persist(trip: Trip): Promise<{ rev: number; conflict: boolean } | undefined> {
+    const countsForSync = syncTripId !== null && trip.id === syncTripId;
+    if (countsForSync) {
+      syncedPersistsInFlight++;
+      syncedEditSeq++;
+    }
     const p = persistPromise.then(async () => {
       set({ saveState: "saving" });
       try {
@@ -705,6 +714,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
     }
   });
   persistPromise = p.catch(() => {}) as any;
+  if (countsForSync) void p.finally(() => syncedPersistsInFlight--).catch(() => {});
   return p;
 }
 
@@ -748,18 +758,42 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
     engine.start(localId, shareId);
   }
 
-  /** A collaborator's saved trip: store it locally and show it, stale (dirty). */
-  function applyRemoteTrip(localId: string, remote: Trip, remoteRev: number): Promise<void> {
+  /**
+   * A collaborator's saved trip: store it locally and show it, stale (dirty).
+   * Resolves false (declined) when a local edit of this trip is being saved
+   * or lands meanwhile — that edit is pushed afterwards and wins.
+   */
+  function applyRemoteTrip(localId: string, remote: Trip, remoteRev: number): Promise<boolean> {
+    const busyAtRequest = syncedPersistsInFlight > 0;
+    const seqAtRequest = syncedEditSeq;
     const p = persistPromise.then(async () => {
-      if (get().currentTrip?.id !== localId) return;
-      const trip: Trip = { ...remote, id: localId };
-      const localRev = await get().repo.applyRemote(trip, remoteRev);
-      if (get().currentTrip?.id !== localId) return;
+      if (get().currentTrip?.id !== localId) return false;
+      if (busyAtRequest || syncedEditSeq !== seqAtRequest) return false;
+      const incoming: Trip = { ...remote, id: localId };
+      const localRev = await get().repo.applyRemote(incoming, remoteRev);
+      if (get().currentTrip?.id !== localId) return false;
+      if (syncedEditSeq !== seqAtRequest) {
+        // The user edited while we stored it: their queued save follows,
+        // overwrites it and is pushed. Keep the revision in step so that
+        // save doesn't raise a false cross-tab conflict.
+        if (localRev !== null) set({ currentTripRev: localRev });
+        return false;
+      }
+      let trip = incoming;
+      let rev: number | null = localRev;
+      if (localRev === null) {
+        // Skipped: another tab here has a newer unpushed edit, or already
+        // stored this revision — show what storage holds.
+        const row = await get().repo.getWithRevision(localId);
+        if (!row || get().currentTrip?.id !== localId) return false;
+        trip = row.trip;
+        rev = row.rev;
+      }
       // Any solve in flight was planning the previous version — drop it.
       invalidateSolves();
       set((s) => ({
         currentTrip: trip,
-        currentTripRev: localRev,
+        currentTripRev: rev,
         trips: s.trips.map((t) => (t.id === localId ? trip : t)),
         // Undoing past a collaborator's change would silently revert it.
         past: [],
@@ -770,6 +804,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         suggestedBases: [],
         toast: SHARE_COPY.remoteApplied,
       }));
+      return true;
     });
     persistPromise = p.catch(() => {}) as any;
     return p;

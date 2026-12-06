@@ -6,6 +6,7 @@ services:
     container_name: travel-planner-api
     restart: unless-stopped
     # No published ports: reachable only from nginx on the compose network.
+    mem_limit: 512m
     volumes:
       - trips-data:/data
 

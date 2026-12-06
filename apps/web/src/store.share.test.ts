@@ -76,6 +76,9 @@ class FakeRepo {
   trips = new Map<string, { trip: Trip; rev: number }>();
   meta = new Map<string, Meta>();
   private n = 0;
+  /** Test hooks: hold put/applyRemote until released. */
+  putGate: Promise<void> | null = null;
+  applyGate: Promise<void> | null = null;
   async list() {
     return { trips: [...this.trips.values()].map((r) => r.trip), failedCount: 0 };
   }
@@ -86,6 +89,7 @@ class FakeRepo {
     return this.trips.get(id);
   }
   async put(trip: Trip) {
+    if (this.putGate) await this.putGate;
     const rev = (this.trips.get(trip.id)?.rev ?? 0) + 1;
     this.trips.set(trip.id, { trip, rev });
     const m = this.meta.get(trip.id);
@@ -119,6 +123,9 @@ class FakeRepo {
   }
   async markPushed() {}
   async applyRemote(trip: Trip, remoteRev: number) {
+    if (this.applyGate) await this.applyGate;
+    const m0 = this.meta.get(trip.id);
+    if (m0?.pendingPush || (m0?.remoteRev ?? 0) >= remoteRev) return null;
     const rev = (this.trips.get(trip.id)?.rev ?? 0) + 1;
     this.trips.set(trip.id, { trip, rev });
     const m = this.meta.get(trip.id)!;
@@ -288,6 +295,54 @@ describe("sync lifecycle", () => {
     expect(s.dirty).toBe(true);
     expect(s.toast).toBe("Trip updated by a collaborator — Regenerate to re-plan");
     expect(repo.trips.get(trip.id)?.trip.name).toBe("Theirs");
+  });
+
+  it("a collaborator's update arriving while a local edit is still being saved does not overwrite it", async () => {
+    const trip = makeTrip("Mine");
+    await seed(trip, true);
+    await useStore.getState().openTrip(trip.id);
+    let release!: () => void;
+    repo.putGate = new Promise((r) => (release = r));
+    useStore.getState().mutateTrip((d) => {
+      d.name = "Mine edited";
+    });
+    const applied = lastSync().deps.onRemoteTrip({ ...trip, name: "Theirs" }, 2);
+    repo.putGate = null;
+    release();
+    expect(await applied).toBe(false);
+    expect(useStore.getState().currentTrip?.name).toBe("Mine edited");
+    expect(repo.trips.get(trip.id)?.trip.name).toBe("Mine edited");
+  });
+
+  it("an edit made while a remote update is being stored keeps the user's version on screen", async () => {
+    const trip = makeTrip("Mine");
+    await seed(trip, true);
+    await useStore.getState().openTrip(trip.id);
+    let release!: () => void;
+    repo.applyGate = new Promise((r) => (release = r));
+    const applied = lastSync().deps.onRemoteTrip({ ...trip, name: "Theirs" }, 2);
+    await Promise.resolve();
+    await Promise.resolve();
+    useStore.getState().mutateTrip((d) => {
+      d.name = "Mine edited";
+    });
+    repo.applyGate = null;
+    release();
+    expect(await applied).toBe(false);
+    await vi.waitFor(() => expect(useStore.getState().saveState).toBe("saved"));
+    expect(useStore.getState().currentTrip?.name).toBe("Mine edited");
+    expect(repo.trips.get(trip.id)?.trip.name).toBe("Mine edited");
+    expect(useStore.getState().toasts.some((t) => /another tab/.test(t.message))).toBe(false);
+  });
+
+  it("when another tab here has a newer unpushed edit, the remote update shows the stored copy", async () => {
+    const trip = makeTrip("Mine");
+    await seed(trip, true);
+    await useStore.getState().openTrip(trip.id);
+    await repo.put({ ...trip, name: "Other tab edit" }); // same browser, pendingPush
+    expect(await lastSync().deps.onRemoteTrip({ ...trip, name: "Older remote" }, 2)).toBe(true);
+    expect(useStore.getState().currentTrip?.name).toBe("Other tab edit");
+    expect(useStore.getState().currentTripRev).toBe(repo.trips.get(trip.id)?.rev);
   });
 
   it("a solve in flight when a remote update lands does not clear dirty or overwrite the trip", async () => {

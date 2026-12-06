@@ -69,6 +69,7 @@ pnpm typecheck  # TypeScript project-reference build (tsc -b)
 | `MAX_BODY_BYTES` | 1000000 | request size cap |
 | `MAX_TRIPS` / `MAX_DB_BYTES` | 10000 / 1000000000 | global caps; new shares refused past either |
 | `SSE_MAX_PER_IP` / `SSE_MAX_PER_TRIP` / `SSE_MAX_TOTAL` | 10 / 50 / 1000 | live-connection caps |
+| `SSE_MAX_QUEUED_BYTES` | 5000000 | unread bytes per live connection before it is dropped |
 | `RETENTION_DAYS` | 180 | delete trips untouched this long |
 | `HEARTBEAT_MS` | 25000 | SSE keep-alive interval |
 
