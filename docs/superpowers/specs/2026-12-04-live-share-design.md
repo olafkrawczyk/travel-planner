@@ -1,0 +1,301 @@
+# Live share & collaborate — design
+
+Date: 2026-12-04 (updated 2026-12-06)
+Status: draft, awaiting approval
+
+## Intent
+
+Today "Share" packs a snapshot of the trip into the URL fragment (`#trip=…`,
+deflate + base64url, see `apps/web/src/share.ts`). The receiver gets a one-off
+copy; nothing they or the sharer change afterwards reaches the other side.
+
+We want Share to create a **live, collaborative trip**: pressing Share stores
+the trip on our own server under a fresh UUID and copies a link. Everyone who
+opens the link edits the same trip; every saved change is POSTed to the server
+and pushed to everyone else who has it open via server-sent events (SSE).
+There are no user accounts — possession of the link is the permission.
+
+## Goals
+
+- Share → server stores the trip under a new UUID → link copied.
+- Opening the link (fresh tab or already-open app) loads the shared trip and
+  keeps it in sync.
+- **Every** persisted edit to a shared trip is POSTed — including edits that
+  only mark the trip dirty and don't trigger a regenerate.
+- Other open clients receive saved updates over SSE and apply them.
+- All time-related planning data round-trips: day start/end times, day
+  start/end locations and sleep bases (hotels/stays), appointments, dwell
+  times, opening hours, priorities, forced days, locked days, pinned order,
+  travel overrides, car rentals, settings. In practice: the whole `Trip`
+  document as validated by `TripSchema` in `@app/domain` — it already
+  contains all of these.
+
+## Non-goals (v1)
+
+- User accounts, auth, permissions, read-only links, revoking a link.
+- Syncing the computed itinerary. Each client regenerates in its own tab;
+  the solver works from the same `Trip`, so results match closely (OSRM
+  responses may differ slightly — accepted).
+- Field-level merge / CRDT / OT. Concurrent edits resolve last-write-wins on
+  the whole trip.
+- Storing every trip server-side at creation. Only shared trips go to the
+  server; unshared trips stay local-only exactly as today.
+- Deleting trips on the server, presence ("who's here"), edit history.
+- Multi-instance server deployments.
+- Spam/abuse protection beyond the limits below (no captcha, no content moderation).
+
+## Anti-goals (would make this a failure even if it "works")
+
+- Breaking the app for solo/offline use. The PWA must keep working with the
+  server unreachable; unshared trips must never depend on it.
+- A malformed or hostile POST corrupting a stored trip — the server must
+  validate with the same `parseTrip` the client uses.
+- Silent loss of the user's own edit when the server is down (local save must
+  still happen; sync status must say "not synced").
+- Echo loops (a client re-POSTing an update it just received).
+
+## Constraints / current state
+
+- No backend exists. `Dockerfile` builds an nginx image serving
+  `apps/web/dist`; `docker-compose.yml` has one service on `127.0.0.1:3007`.
+- Trips persist to IndexedDB via Dexie (`packages/storage/src/localRepository.ts`),
+  behind the `TripRepository` interface which already carries a per-row
+  revision and `expectedRev` conflict flag (cross-tab detection).
+- All writes go through `persist()` in `apps/web/src/store.ts` (serialized via
+  `persistPromise`), called from `mutateTrip` and friends — the single choke
+  point to hook outbound sync.
+- `importJson` always assigns a fresh local id (`newTripId()`).
+- The PWA service worker uses `navigateFallback: "index.html"`.
+- Node 22 is available.
+
+## Approaches considered
+
+1. **Small Node server + SQLite in the existing Docker setup** — four routes,
+   one DB file on a volume, validates with `@app/domain`. Least moving parts,
+   fits current self-hosting. **Chosen.**
+2. Node + Postgres with LISTEN/NOTIFY — only pays off with several server
+   instances; more to operate for no v1 gain.
+3. Hosted BaaS (Supabase/Firebase) — no server code, but an external
+   dependency and account, data leaves our server, and its own realtime
+   channel instead of SSE.
+
+Decided with the user: option 1; trip gets a UUID at share time; only shared
+trips go to the server; sync the `Trip` document (inputs), not the itinerary;
+simplest workable conflict handling for v1 (last write wins).
+
+## Design
+
+### Server — `apps/server` (new workspace package)
+
+- Node 22, TypeScript. HTTP framework: Hono + `@hono/node-server`
+  (has an SSE streaming helper). *Builder's call if a lighter option is
+  preferred.*
+- SQLite via `node:sqlite` (built into Node 22, no native build in Docker).
+  *My call; `better-sqlite3` is an acceptable swap.*
+- Table:
+  ```sql
+  CREATE TABLE trips (
+    id         TEXT PRIMARY KEY,   -- share UUID (v4)
+    json       TEXT NOT NULL,      -- TripSchema-valid Trip
+    rev        INTEGER NOT NULL,   -- starts at 1, +1 per write
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  ```
+- Routes (all JSON, same-origin, under `/api`):
+  - `POST /api/trips` body `{ id, trip }` — create. `id` must be a UUID v4
+    generated by the client (`crypto.randomUUID()`); 409 if it exists.
+    Returns `{ id, rev: 1 }`.
+  - `GET /api/trips/:id` → `{ trip, rev }` or 404.
+  - `POST /api/trips/:id` body `{ trip, baseRev, clientId }` — save. Always
+    writes (last write wins), bumps `rev`, returns
+    `{ rev, conflict: baseRev !== previousRev }`. Then broadcasts.
+  - `GET /api/trips/:id/events` — SSE. On connect, sends the current
+    `{ rev }` as a `hello` event; on every save sends
+    `event: update`, `data: { rev, trip, clientId }`. Heartbeat comment every
+    ~25 s.
+- Validation: every incoming trip goes through `parseTrip` from
+  `@app/domain` (runs migrations + schema caps). 400 on failure. Body size
+  cap 1 MB (see abuse limits). Reject non-UUID ids with 400.
+- Pub/sub: in-memory `Map<tripId, Set<subscriber>>`; single instance only.
+- Stored `trip.id` is irrelevant to clients (each client keeps its own local
+  id, see below); server stores the JSON as validated.
+
+### Docker / nginx
+
+- New `server` image (Node 22 alpine), new compose service, named volume
+  mounted for the SQLite file (e.g. `/data/trips.db`, path via env var).
+- nginx (`docker/nginx.conf`) proxies `/api/` to the server service. For the
+  events route: `proxy_buffering off`, `proxy_cache off`,
+  `proxy_read_timeout` ≥ 1 h, `proxy_http_version 1.1`, empty `Connection`.
+  Gzip must not apply to `text/event-stream`.
+- Vite dev server proxies `/api` to the local server port; add a root script
+  to run both in dev.
+- PWA: add `navigateFallbackDenylist: [/^\/api\//]` so the SW never answers
+  API navigations with `index.html`.
+
+### Public access — existing Cloudflare Tunnel
+
+The host has no static IP. The app is **already** public at
+`https://travel.olafkrawczyk.com` through a locally-managed named tunnel,
+and v1 reuses it unchanged:
+
+- `cloudflared-travel.service` (systemd, on the host, not in compose) runs
+  `cloudflared tunnel --config ~/.cloudflared/travel-planner.yml run`.
+- That config maps `travel.olafkrawczyk.com` → `http://127.0.0.1:3007`,
+  which is the nginx container's host binding from `docker-compose.yml`.
+- DNS for `olafkrawczyk.com` is on Cloudflare; the hostname is stable, so
+  share links (`https://travel.olafkrawczyk.com/#share=<uuid>`) stay valid.
+
+Consequences for the build:
+
+- **No tunnel or DNS changes.** `/api/*` is served by the same nginx on the
+  same origin, so it rides the existing hostname route. Keep nginx on
+  `127.0.0.1:3007`; the API server publishes no host port (compose-internal
+  only).
+- **Client IP behind Cloudflare:** nginx sees the Docker gateway address
+  (cloudflared connects from the host to the published port), so nginx
+  sets `X-Real-IP` from `CF-Connecting-IP`, falling back to `$remote_addr`
+  for direct local access. The server trusts only `X-Real-IP`. Acceptable
+  because nginx is bound to loopback — only local processes could spoof
+  the header.
+- **SSE through Cloudflare:** the events response sends
+  `Content-Type: text/event-stream` and `Cache-Control: no-cache, no-transform`
+  (stops Cloudflare compressing/buffering it). Cloudflare drops idle proxied
+  connections after ~100 s; the ~25 s heartbeat keeps them open, and
+  `EventSource` reconnect + the `hello` rev check cover any drop.
+- **Caching:** `/api/*` responses send `Cache-Control: no-store` so
+  Cloudflare's edge never serves a stale trip.
+- **Deploy:** `docker compose up -d --build` as today; the tunnel service
+  needs no restart. README documents the tunnel setup for reference.
+
+### Client — linking a local trip to a share
+
+- Local trips keep their local id. The link to a server trip is **storage
+  metadata, not part of the `Trip` document**: the Dexie row gains
+  `shareId?: string` and `remoteRev?: number`. (Keeps exports and the domain
+  schema unchanged; an exported file is never accidentally "live".)
+  `TripRepository` gains methods to read/set these (exact API: builder's call).
+- Outgoing trips: client replaces nothing; incoming trips: client overwrites
+  `trip.id` with its local id before storing.
+
+### Client — Share flow
+
+- **Unshared trip:** `crypto.randomUUID()` → `POST /api/trips` → store
+  `shareId`/`remoteRev` on the row → copy `<origin>/#share=<uuid>` → toast
+  "Link copied — anyone with it can edit". Server unreachable → toast an
+  error; fall back to the existing `#trip=` snapshot link (current
+  behaviour, including the oversize → JSON download fallback).
+- **Already shared trip:** just copy the existing link (no new UUID).
+- Old `#trip=` links still open as one-off imports (unchanged).
+
+### Client — opening a `#share=<uuid>` link
+
+- Handled alongside the existing `#trip=` hash handling in `App.tsx`
+  (boot + `hashchange`).
+- If a local trip already has that `shareId` → open it (then sync).
+- Else `GET /api/trips/:id` → import under a fresh local id with
+  `shareId`/`remoteRev` set → open it. 404 → "This shared trip doesn't exist".
+  Network error → "Couldn't reach the server".
+- Clear the hash after handling (as the `#trip=` path does, if it does).
+
+### Client — sync engine (new module, e.g. `apps/web/src/sync.ts`)
+
+Active only while a shared trip is the open trip.
+
+- **Outbound:** after a successful local `persist()` of a shared trip, POST
+  the latest trip with `baseRev = remoteRev` and this tab's `clientId`
+  (random per tab). Debounce/coalesce (~500 ms, always send the newest
+  state; at most one request in flight). This covers every edit path,
+  dirty-only edits included, because they all go through `persist()`.
+  On success store the returned `rev` as `remoteRev`. If `conflict: true`,
+  show the same kind of notice the cross-tab conflict uses ("someone else
+  changed this trip just before your edit — yours was saved on top").
+- **Inbound:** `EventSource` on `/api/trips/:id/events`. On `update`:
+  - ignore if `clientId` is ours or `rev <= remoteRev`;
+  - ignore if this tab has an unsent or in-flight outbound save (ours will
+    land later and win — last write wins, consistent both ways);
+  - otherwise: overwrite `id` with the local id, persist locally (without
+    triggering outbound sync), replace `currentTrip`, set `remoteRev`,
+    mark `dirty` (itinerary stays visible but stale; user regenerates),
+    clear the undo/redo stacks (`past`/`future`) — undoing past a
+    collaborator's change would silently revert it — and toast
+    "Trip updated by a collaborator — Regenerate to re-plan".
+- **Reconnect / offline:** `EventSource` reconnects on its own. On (re)open
+  (`hello` event), compare server `rev` with `remoteRev`: if this tab has
+  unsent changes, push them (they win); else if server is ahead, `GET` and
+  apply as an inbound update.
+- **Status:** a small sync indicator next to the existing save state:
+  shared/synced, syncing, offline-not-synced. Local saves always happen
+  first, regardless of server reachability.
+- Switching trips or closing the trip closes the `EventSource`.
+
+### Public exposure — abuse limits
+
+The server is reachable from the public internet (confirmed by the user).
+No accounts, so limits are per IP plus global caps. Numbers are the author's
+calls, all configurable via env vars:
+
+- **Client IP:** nginx sets `X-Real-IP`; the server trusts only that header
+  (it is never exposed directly — compose publishes only nginx).
+- **Rate limits** (in-memory token buckets per IP): create 10/hour; save
+  120/min; get 120/min. Over the limit → `429` with `Retry-After`; the
+  client shows "Too many changes — retrying shortly" and retries the
+  coalesced save after the delay.
+- **Body cap:** 1 MB per request (real trips are far smaller).
+- **Global caps:** at most 10 000 stored trips or 1 GB DB file. Over either
+  → create returns `503 { code: "capacity" }`; the client falls back to the
+  existing `#trip=` snapshot link with a toast. Saves to existing trips
+  still work.
+- **SSE connections:** max 10 per IP, 50 per trip, 1 000 total → `429`.
+  Client keeps working local-only and shows "offline — not synced".
+- **Retention:** column `last_access_at` (updated on get, save and SSE
+  connect). A daily sweep deletes trips untouched for 180 days. Opening an
+  expired link → "This shared trip has expired or doesn't exist". A local
+  copy linked to a deleted share stays usable; it gets unlinked (`shareId`
+  cleared) when the server answers 404, and sharing it again creates a new
+  UUID.
+- **No enumeration:** there is no list endpoint; UUID v4 ids are the only
+  way in.
+
+### Edge cases (decided after builder review — author's calls)
+
+- **Unsent edits survive reloads and trip switches.** The Dexie row also
+  carries `pendingPush: boolean`, set on every local persist of a shared
+  trip and cleared when the server acknowledges that state. On open /
+  reconnect: `pendingPush` → push (local wins, same last-write-wins rule as
+  in-tab); otherwise pull if the server is ahead. The indicator reads
+  `pendingPush`, so it never shows "synced" for an unpushed edit.
+- **Version skew.** The server rejects a save whose `trip.schemaVersion` is
+  older than the stored one with `409 { code: "client-outdated" }` (prevents
+  an old cached build silently dropping newer fields). Client shows "A newer
+  version of the app is available — reload to keep syncing" and pauses
+  outbound sync. A client that can't parse an incoming/linked trip (newer
+  schema) shows the same reload message instead of a corruption error.
+  Server and web ship together in one compose deploy.
+- **Two tabs, same shared trip, same browser.** Per-tab sync, no tab
+  leader. Only the tab that made an edit POSTs it; the other receives it
+  over SSE. Applying a remote update writes locally **without** the
+  cross-tab `expectedRev` check (and refreshes `currentTripRev`), so it
+  never raises a false conflict notice.
+- **Solver-made trip changes** (`applyAutoCluster` under `clusterFirst`)
+  are pushed like any other edit. They're idempotent, so at most one extra
+  write per regenerate — accepted for v1.
+
+### Testing
+
+- Server: route tests (create, get, save, 400 on invalid trip / bad id,
+  409 duplicate, conflict flag, SSE broadcast to a second subscriber).
+- Client: sync module with mocked `fetch`/`EventSource` — echo suppression,
+  stale-rev ignore, pending-local-save ignore, debounce coalescing,
+  reconnect push/pull, remote apply clears undo and marks dirty.
+- Storage: `shareId`/`remoteRev` round-trip; Dexie schema version bump
+  keeps existing rows.
+
+## Left to the builder
+
+- HTTP framework and SQLite binding (picks above are suggestions).
+- Exact `TripRepository` additions and Dexie version bump shape.
+- Debounce interval, heartbeat interval, sync-indicator styling and copy.
+- Dev-script orchestration (concurrently vs two terminals).
+- Whether `POST /api/trips` and `POST /api/trips/:id` share code.
