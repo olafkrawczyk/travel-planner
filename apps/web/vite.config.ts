@@ -15,6 +15,8 @@ export default defineConfig({
       workbox: {
         globPatterns: ["**/*.{js,css,html,svg,png,woff2}"],
         navigateFallback: "index.html",
+        // Never answer live-share API navigations with the app shell.
+        navigateFallbackDenylist: [/^\/api\//],
         runtimeCaching: [
           {
             // Vector tiles: cache-first with a cap, but never precached.
@@ -55,6 +57,8 @@ export default defineConfig({
     },
   },
   worker: { format: "es" },
+  // Live-share API (apps/server) in dev: `pnpm dev:server` alongside `pnpm dev`.
+  server: { proxy: { "/api": { target: "http://localhost:8787" } } },
   build: {
     target: "es2022",
     rollupOptions: {

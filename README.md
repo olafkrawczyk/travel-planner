@@ -49,10 +49,34 @@ pnpm test       # run the full Vitest suite across all packages
 pnpm typecheck  # TypeScript project-reference build (tsc -b)
 ```
 
+## Live sharing
+
+**Share** stores the trip on this app's own server under a random UUID and copies a link (`https://<host>/#share=<uuid>`). Anyone with the link can edit; every saved change is sent to the server and pushed to other open copies over server-sent events. Each person regenerates the itinerary in their own tab — only the trip's inputs (places, days, stays, appointments, settings) are synced. Unshared trips never leave the browser.
+
+- **Server:** `apps/server` — Hono on Node 22 with `node:sqlite`, bundled by esbuild to `apps/server/dist/main.js`. nginx proxies `/api/` to it; it has no public port of its own.
+- **Data:** SQLite file in the `trips-data` Docker volume (`/data/trips.db`). Trips untouched for 180 days are deleted by a daily sweep.
+- **Dev:** `pnpm dev:server` (port 8787, db `apps/server/dev-trips.db`) alongside `pnpm dev`; Vite proxies `/api`.
+- **Deploy:** `pnpm build && docker compose up -d --build`.
+- **Public access:** the host has no static IP; `cloudflared-travel.service` (systemd, config `~/.cloudflared/travel-planner.yml`) tunnels `travel.olafkrawczyk.com` → `127.0.0.1:3007` (nginx). The API rides the same hostname, so the tunnel needs no changes. nginx forwards Cloudflare's `CF-Connecting-IP` as `X-Real-IP` for rate limiting.
+
+| Env var (api container) | Default | Meaning |
+|---|---|---|
+| `PORT` | 8787 | listen port |
+| `DB_PATH` | /data/trips.db | SQLite file |
+| `RATE_CREATE_PER_HOUR` | 10 | shares created per IP |
+| `RATE_SAVE_PER_MIN` | 120 | saves per IP |
+| `RATE_GET_PER_MIN` | 120 | reads + live connections per IP |
+| `MAX_BODY_BYTES` | 1000000 | request size cap |
+| `MAX_TRIPS` / `MAX_DB_BYTES` | 10000 / 1000000000 | global caps; new shares refused past either |
+| `SSE_MAX_PER_IP` / `SSE_MAX_PER_TRIP` / `SSE_MAX_TOTAL` | 10 / 50 / 1000 | live-connection caps |
+| `RETENTION_DAYS` | 180 | delete trips untouched this long |
+| `HEARTBEAT_MS` | 25000 | SSE keep-alive interval |
+
 ## Repository layout
 
 ```
 apps/web            React 18 + Vite PWA (Zustand store, Comlink worker bridge, MapLibre map, timeline)
+apps/server         live-share API: Hono + node:sqlite, SSE updates (bundled with esbuild)
 packages/domain     zod schemas + types, schemaVersion, "HH:mm" ↔ minutes helpers
 packages/geo        haversine distance, Photon geocoding client (debounce + cache)
 packages/solver     matrix, giantTour, split, sequence, alns, incremental resolve — pure, zero DOM deps

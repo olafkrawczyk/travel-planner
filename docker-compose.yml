@@ -1,0 +1,26 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: apps/server/Dockerfile
+    container_name: travel-planner-api
+    restart: unless-stopped
+    # No published ports: reachable only from nginx on the compose network.
+    volumes:
+      - trips-data:/data
+
+  travel-planner:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: travel-planner
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      # Public access goes through the host's cloudflared tunnel
+      # (travel.olafkrawczyk.com → 127.0.0.1:3007).
+      - "127.0.0.1:3007:80"
+
+volumes:
+  trips-data:
