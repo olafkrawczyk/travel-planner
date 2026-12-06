@@ -26,6 +26,22 @@ export const MAX_DECOMPRESSED_BYTES = 5_000_000; // 5 MB
 
 export const FRAGMENT_PREFIX = "#trip=";
 
+/** Live-share link fragment: `#share=<uuid>` (the trip lives on our server). */
+export const SHARE_PREFIX = "#share=";
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** The share UUID from a `#share=` hash, or null if absent/invalid. */
+export function parseShareHash(hash: string): string | null {
+  if (!hash.startsWith(SHARE_PREFIX)) return null;
+  const id = hash.slice(SHARE_PREFIX.length);
+  return UUID_V4.test(id) ? id.toLowerCase() : null;
+}
+
+/** Full live-share URL for a share id on the current origin. */
+export function shareUrl(shareId: string): string {
+  return `${window.location.origin}${window.location.pathname}${SHARE_PREFIX}${shareId}`;
+}
+
 export type ShareErrorCode =
   | "unsupported" // CompressionStream/DecompressionStream unavailable
   | "oversize" // encoded fragment exceeds MAX_FRAGMENT

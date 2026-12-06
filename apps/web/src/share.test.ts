@@ -158,3 +158,13 @@ describe("downloadJson", () => {
     }
   });
 });
+
+describe("live share links", () => {
+  it("parseShareHash accepts a v4 uuid and rejects junk", async () => {
+    const { parseShareHash } = await import("./share");
+    expect(parseShareHash("#share=11111111-1111-4111-8111-111111111111")).toBe("11111111-1111-4111-8111-111111111111");
+    expect(parseShareHash("#share=abc")).toBeNull();
+    expect(parseShareHash("#trip=xyz")).toBeNull();
+    expect(parseShareHash("")).toBeNull();
+  });
+});
