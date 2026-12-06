@@ -1,0 +1,337 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Trip } from "@app/domain";
+
+const h = vi.hoisted(() => {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const syncs: any[] = [];
+  const api = {
+    create: vi.fn(),
+    get: vi.fn(),
+    save: vi.fn(),
+    eventsUrl: (id: string) => `/api/trips/${id}/events`,
+  };
+  const solve = vi.fn((..._args: unknown[]): Promise<unknown> => new Promise(() => {}));
+  return { syncs, api, solve };
+});
+
+vi.mock("./worker/solverClient", () => ({
+  solverClient: {
+    solve: h.solve,
+    resolve: vi.fn(() => new Promise(() => {})),
+    evaluateBaseSuggestions: vi.fn(() => Promise.resolve([])),
+    cancelShadowSolves: vi.fn(),
+  },
+}));
+vi.mock("@app/storage", () => ({
+  LocalRepository: class {},
+  DexieMatrixCache: class {
+    async get() {
+      return undefined;
+    }
+    async put() {}
+  },
+  matrixCacheKey: () => "k",
+}));
+vi.mock("./sync/api", async (orig) => {
+  const real = await orig<typeof import("./sync/api")>();
+  return { ...real, createShareApi: () => h.api };
+});
+vi.mock("./sync/tripSync", async (orig) => ({
+  ...(await orig<typeof import("./sync/tripSync")>()),
+  TripSync: class {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    started: any = null;
+    stopped = false;
+    saved: Trip[] = [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    constructor(readonly deps: any) {
+      h.syncs.push(this);
+    }
+    start(localId: string, shareId: string) {
+      this.started = [localId, shareId];
+    }
+    stop() {
+      this.stopped = true;
+    }
+    localSaved(t: Trip) {
+      this.saved.push(t);
+    }
+  },
+}));
+
+import { ApiError, NetworkError } from "./sync/api";
+import { useStore } from "./store";
+import { dateRange, emptyTrip } from "./tripFactory";
+
+const SHARE = "11111111-1111-4111-8111-111111111111";
+
+interface Meta {
+  shareId: string;
+  remoteRev: number;
+  pendingPush: boolean;
+}
+
+/** In-memory stand-in for LocalRepository incl. share metadata. */
+class FakeRepo {
+  trips = new Map<string, { trip: Trip; rev: number }>();
+  meta = new Map<string, Meta>();
+  private n = 0;
+  async list() {
+    return { trips: [...this.trips.values()].map((r) => r.trip), failedCount: 0 };
+  }
+  async get(id: string) {
+    return this.trips.get(id)?.trip;
+  }
+  async getWithRevision(id: string) {
+    return this.trips.get(id);
+  }
+  async put(trip: Trip) {
+    const rev = (this.trips.get(trip.id)?.rev ?? 0) + 1;
+    this.trips.set(trip.id, { trip, rev });
+    const m = this.meta.get(trip.id);
+    if (m) this.meta.set(trip.id, { ...m, pendingPush: true });
+    return { rev, conflict: false };
+  }
+  async delete(id: string) {
+    this.trips.delete(id);
+    this.meta.delete(id);
+  }
+  async exportJson(id: string) {
+    return JSON.stringify(this.trips.get(id)!.trip);
+  }
+  async importJson(json: string) {
+    const trip = { ...(JSON.parse(json) as Trip), id: `trip_imported_${++this.n}` };
+    await this.put(trip);
+    return trip;
+  }
+  async getSyncMeta(id: string) {
+    return this.meta.get(id);
+  }
+  async findByShareId(shareId: string) {
+    for (const [id, m] of this.meta) if (m.shareId === shareId) return this.trips.get(id)?.trip;
+    return undefined;
+  }
+  async linkShare(id: string, shareId: string, remoteRev: number) {
+    this.meta.set(id, { shareId, remoteRev, pendingPush: false });
+  }
+  async unlinkShare(id: string) {
+    this.meta.delete(id);
+  }
+  async markPushed() {}
+  async applyRemote(trip: Trip, remoteRev: number) {
+    const rev = (this.trips.get(trip.id)?.rev ?? 0) + 1;
+    this.trips.set(trip.id, { trip, rev });
+    const m = this.meta.get(trip.id)!;
+    this.meta.set(trip.id, { ...m, remoteRev, pendingPush: false });
+    return rev;
+  }
+}
+
+let repo: FakeRepo;
+const writeText = vi.fn(async () => {});
+
+function makeTrip(name = "Shared trip"): Trip {
+  return emptyTrip(name, dateRange("2026-05-01", "2026-05-03"));
+}
+
+async function seed(trip: Trip, linked = false) {
+  await repo.put(trip);
+  if (linked) await repo.linkShare(trip.id, SHARE, 1);
+  useStore.setState({ trips: [trip] });
+}
+
+const lastSync = () => h.syncs[h.syncs.length - 1];
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  h.syncs.length = 0;
+  useStore.getState().closeTrip();
+  repo = new FakeRepo();
+  useStore.setState({
+    repo: repo as unknown as ReturnType<typeof useStore.getState>["repo"],
+    trips: [],
+    toast: null,
+    toasts: [],
+  });
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  vi.stubGlobal("window", { location: { origin: "https://travel.example", pathname: "/" } });
+});
+afterEach(() => vi.unstubAllGlobals());
+
+describe("shareTripLive", () => {
+  it("shareTripLive creates a share once and reuses the link afterwards", async () => {
+    const trip = makeTrip();
+    await seed(trip);
+    h.api.create.mockResolvedValueOnce({ rev: 1 });
+    const first = await useStore.getState().shareTripLive(trip.id);
+    expect(first).toBe("Link copied — anyone with it can edit");
+    expect(h.api.create).toHaveBeenCalledTimes(1);
+    const shareId = (await repo.getSyncMeta(trip.id))!.shareId;
+    expect(writeText).toHaveBeenLastCalledWith(`https://travel.example/#share=${shareId}`);
+    const second = await useStore.getState().shareTripLive(trip.id);
+    expect(second).toBe("Link copied");
+    expect(h.api.create).toHaveBeenCalledTimes(1);
+    expect(writeText).toHaveBeenLastCalledWith(`https://travel.example/#share=${shareId}`);
+  });
+
+  it("shareTripLive falls back to the snapshot link when the server is unreachable", async () => {
+    const trip = makeTrip();
+    await seed(trip);
+    h.api.create.mockRejectedValueOnce(new NetworkError());
+    vi.stubGlobal("CompressionStream", undefined); // snapshot path then reports its own message
+    const msg = await useStore.getState().shareTripLive(trip.id);
+    expect(msg).toMatch(/^Live sharing is unavailable right now — /);
+    expect(await repo.getSyncMeta(trip.id)).toBeUndefined();
+  });
+
+  it("shareTripLive falls back on 503 capacity and on 413", async () => {
+    const trip = makeTrip();
+    await seed(trip);
+    vi.stubGlobal("CompressionStream", undefined);
+    h.api.create.mockRejectedValueOnce(new ApiError(503, "capacity"));
+    expect(await useStore.getState().shareTripLive(trip.id)).toMatch(/^Live sharing is unavailable right now — /);
+    h.api.create.mockRejectedValueOnce(new ApiError(413, "too-large"));
+    expect(await useStore.getState().shareTripLive(trip.id)).toMatch(/^Live sharing is unavailable right now — /);
+  });
+
+  it("sharing the open trip starts syncing it", async () => {
+    const trip = makeTrip();
+    await seed(trip);
+    await useStore.getState().openTrip(trip.id);
+    h.api.create.mockResolvedValueOnce({ rev: 1 });
+    await useStore.getState().shareTripLive(trip.id);
+    const shareId = (await repo.getSyncMeta(trip.id))!.shareId;
+    expect(lastSync().started).toEqual([trip.id, shareId]);
+    expect(useStore.getState().currentShareId).toBe(shareId);
+  });
+});
+
+describe("openSharedLink", () => {
+  it("openSharedLink twice opens the same local trip without duplicating", async () => {
+    h.api.get.mockResolvedValue({ trip: makeTrip("From link"), rev: 3 });
+    await Promise.all([useStore.getState().openSharedLink(SHARE), useStore.getState().openSharedLink(SHARE)]);
+    await useStore.getState().openSharedLink(SHARE);
+    expect(h.api.get).toHaveBeenCalledTimes(1);
+    expect(repo.trips.size).toBe(1);
+    expect(useStore.getState().trips).toHaveLength(1);
+    const open = useStore.getState().currentTrip!;
+    expect(open.name).toBe("From link");
+    expect(await repo.getSyncMeta(open.id)).toEqual({ shareId: SHARE, remoteRev: 3, pendingPush: false });
+    expect(lastSync().started).toEqual([open.id, SHARE]);
+  });
+
+  it("openSharedLink after deleting the local copy re-imports a fresh linked trip", async () => {
+    h.api.get.mockResolvedValue({ trip: makeTrip("From link"), rev: 3 });
+    await useStore.getState().openSharedLink(SHARE);
+    const firstId = useStore.getState().currentTrip!.id;
+    await useStore.getState().deleteTrip(firstId);
+    await useStore.getState().openSharedLink(SHARE);
+    const secondId = useStore.getState().currentTrip!.id;
+    expect(secondId).not.toBe(firstId);
+    expect(h.api.get).toHaveBeenCalledTimes(2);
+    expect((await repo.getSyncMeta(secondId))?.shareId).toBe(SHARE);
+  });
+
+  it("openSharedLink shows the expired message on 404 and the server message on network error", async () => {
+    h.api.get.mockRejectedValueOnce(new ApiError(404, "not-found"));
+    await useStore.getState().openSharedLink(SHARE);
+    expect(useStore.getState().toast).toBe("This shared trip has expired or doesn't exist");
+    h.api.get.mockRejectedValueOnce(new NetworkError());
+    await useStore.getState().openSharedLink(SHARE);
+    expect(useStore.getState().toast).toBe("Couldn't reach the server");
+    expect(repo.trips.size).toBe(0);
+  });
+
+  it("a link to a trip saved by a newer app version asks for a reload", async () => {
+    h.api.get.mockResolvedValueOnce({ trip: { ...makeTrip(), schemaVersion: 999 }, rev: 1 });
+    await useStore.getState().openSharedLink(SHARE);
+    expect(useStore.getState().toast).toBe("A newer version of the app is available — reload to keep syncing");
+    expect(repo.trips.size).toBe(0);
+  });
+});
+
+describe("sync lifecycle", () => {
+  it("local edits of a shared open trip call sync.localSaved; unshared trips do not", async () => {
+    const shared = makeTrip("Shared");
+    await seed(shared, true);
+    await useStore.getState().openTrip(shared.id);
+    useStore.getState().mutateTrip((d) => {
+      d.name = "Renamed";
+    });
+    await vi.waitFor(() => expect(lastSync().saved.map((t: Trip) => t.name)).toEqual(["Renamed"]));
+
+    const solo = makeTrip("Solo");
+    await seed(solo);
+    await useStore.getState().openTrip(solo.id);
+    const before = h.syncs.length;
+    useStore.getState().mutateTrip((d) => {
+      d.name = "Solo renamed";
+    });
+    await vi.waitFor(() => expect(useStore.getState().saveState).toBe("saved"));
+    expect(h.syncs.length).toBe(before);
+    expect(useStore.getState().syncStatus).toBeNull();
+  });
+
+  it("remote trip replaces currentTrip, clears undo/redo, marks dirty and toasts", async () => {
+    const trip = makeTrip("Mine");
+    await seed(trip, true);
+    await useStore.getState().openTrip(trip.id);
+    useStore.setState({ past: [trip], future: [trip], dirty: false, pendingChanges: 0 });
+    const remote = { ...trip, id: "trip_on_someone_elses_device", name: "Theirs" };
+    await lastSync().deps.onRemoteTrip(remote, 5);
+    const s = useStore.getState();
+    expect(s.currentTrip?.name).toBe("Theirs");
+    expect(s.currentTrip?.id).toBe(trip.id);
+    expect(s.trips.find((t) => t.id === trip.id)?.name).toBe("Theirs");
+    expect(s.past).toEqual([]);
+    expect(s.future).toEqual([]);
+    expect(s.dirty).toBe(true);
+    expect(s.toast).toBe("Trip updated by a collaborator — Regenerate to re-plan");
+    expect(repo.trips.get(trip.id)?.trip.name).toBe("Theirs");
+  });
+
+  it("a solve in flight when a remote update lands does not clear dirty or overwrite the trip", async () => {
+    let finish!: (it: unknown) => void;
+    h.solve.mockImplementationOnce((...args: unknown[]) => {
+      const onDone = args[3] as (it: unknown) => void;
+      finish = onDone;
+      return new Promise(() => {});
+    });
+    const trip = makeTrip("Mine");
+    await seed(trip, true);
+    await useStore.getState().openTrip(trip.id); // starts the (held) solve
+    await lastSync().deps.onRemoteTrip({ ...trip, name: "Theirs" }, 2);
+    finish({ days: [], unscheduled: [], stats: { totalTravelMin: 0, totalWaitMin: 0, score: 0 } });
+    const s = useStore.getState();
+    expect(s.dirty).toBe(true);
+    expect(s.currentTrip?.name).toBe("Theirs");
+    expect(s.solving).toBe(false);
+  });
+
+  it("switching or closing trips stops the sync engine", async () => {
+    const a = makeTrip("A");
+    const b = makeTrip("B");
+    await seed(a, true);
+    await repo.put(b);
+    useStore.setState({ trips: [a, b] });
+    await useStore.getState().openTrip(a.id);
+    const syncA = lastSync();
+    await useStore.getState().openTrip(b.id);
+    expect(syncA.stopped).toBe(true);
+    expect(useStore.getState().currentShareId).toBeNull();
+    await useStore.getState().openTrip(a.id);
+    const syncA2 = lastSync();
+    useStore.getState().closeTrip();
+    expect(syncA2.stopped).toBe(true);
+    expect(useStore.getState().syncStatus).toBeNull();
+  });
+
+  it("an expired share unlinks and tells the user", async () => {
+    const trip = makeTrip();
+    await seed(trip, true);
+    await useStore.getState().openTrip(trip.id);
+    lastSync().deps.onUnlinked();
+    expect(useStore.getState().currentShareId).toBeNull();
+    expect(useStore.getState().toast).toBe("This shared trip has expired or doesn't exist");
+  });
+});

@@ -9,6 +9,7 @@ import {
   type CarRental,
   newPlaceId,
   newRentalId,
+  schemaVersion,
   tryParseHHMM,
 } from "@app/domain";
 import { LocalRepository, DexieMatrixCache, matrixCacheKey, type MatrixCache } from "@app/storage";
@@ -28,6 +29,9 @@ import {
 } from "./tripFactory";
 import { staysFor, validateStays, withHotel, type Stay } from "./stays";
 import { validateRental } from "./rentals";
+import { shareTrip, shareUrl } from "./share";
+import { ApiError, NetworkError, createShareApi } from "./sync/api";
+import { SYNC_NOTICES, TripSync, type SyncStatus } from "./sync/tripSync";
 import { PHOTON_CONTACT } from "./photonContact";
 
 export { dateRange, MAX_TRIP_DAYS };
@@ -165,6 +169,10 @@ export interface StoreState {
   /** Count of deferred edits piled up since the itinerary went stale — purely
    *  informational, for the Regenerate button's label/title. */
   pendingChanges: number;
+  /** Live-share sync state of the open trip; null when it isn't shared. */
+  syncStatus: SyncStatus | null;
+  /** Share id of the open trip, or null when it isn't shared. */
+  currentShareId: string | null;
 
   init(): Promise<void>;
   createTrip(name: string, city: string, startDate: string, endDate: string): Promise<void>;
@@ -175,6 +183,12 @@ export interface StoreState {
   deleteTrip(id: string): Promise<void>;
   exportTripJson(id: string): Promise<string | null>;
   importTripJson(json: string): Promise<boolean>;
+  /** Share a trip live (creates the server copy once, then reuses it) and
+   *  copy its link. Falls back to the snapshot `#trip=` link when the server
+   *  can't take it. Returns the toast text. */
+  shareTripLive(id: string): Promise<string>;
+  /** Open a `#share=<uuid>` link: the existing local copy, or import it. */
+  openSharedLink(shareId: string): Promise<void>;
   /** Immer-mutate the current trip and persist. Live edits (see `LIVE_EDITS`)
    *  solve immediately, same as always; every other edit only marks the trip
    *  `dirty` — the user regenerates explicitly via `regenerate()`. */
@@ -336,12 +350,37 @@ function recordDrag(draft: Trip, placeId: string, dayId: string, itinerary: Itin
  * else is "info" and auto-dismisses (see ToastStack).
  */
 let toastSeq = 0;
+
+/** Live-share copy fixed by the design spec. */
+const SHARE_COPY = {
+  created: "Link copied — anyone with it can edit",
+  copied: "Link copied",
+  remoteApplied: "Trip updated by a collaborator — Regenerate to re-plan",
+  expired: "This shared trip has expired or doesn't exist",
+  unreachable: "Couldn't reach the server",
+  fallbackPrefix: "Live sharing is unavailable right now — ",
+} as const;
+
+const shareApi = createShareApi();
+/** Per-tab id so this tab ignores the server's echo of its own saves. */
+const syncClientId = crypto.randomUUID();
+
+async function copyLink(url: string, okMessage: string): Promise<string> {
+  try {
+    await navigator.clipboard.writeText(url);
+    return okMessage;
+  } catch {
+    return `Could not copy the link — clipboard access was blocked. Link: ${url}`;
+  }
+}
 function classifyToast(message: string): "info" | "error" {
   // "another tab" (release audit item 3): a cross-tab write-conflict notice
   // is important enough to persist until dismissed, same as any other error
   // here — a user mid-edit is unlikely to be staring at the toast stack
   // during its 4s auto-dismiss window.
-  return /\b(fail(ed)?|error|could not|invalid|unavailable|another tab)\b/i.test(message)
+  // Live-share notices that need action (expired link, reload, conflict,
+  // unreachable server) persist too.
+  return /\b(fail(ed)?|error|could not|couldn't|invalid|unavailable|another tab|expired|reload|someone else|too large)\b/i.test(message)
     ? "error"
     : "info";
 }
@@ -650,6 +689,8 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
       }
       clearTimeout(saveIdleTimer);
       saveIdleTimer = setTimeout(() => set({ saveState: "idle" }), 2000);
+      // Live share: every saved edit of the open shared trip goes to the server.
+      if (sync && syncTripId === trip.id) sync.localSaved(trip);
       return result;
     } catch (e) {
       clearTimeout(saveIdleTimer); // stay in "error" — do not time out back to "idle"
@@ -666,6 +707,73 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
   persistPromise = p.catch(() => {}) as any;
   return p;
 }
+
+  // ---- live share sync ----------------------------------------------------
+
+  let sync: TripSync | null = null;
+  /** Local id of the trip `sync` is running for. */
+  let syncTripId: string | null = null;
+  /** In-flight `openSharedLink` per share id (boot + hashchange can race). */
+  const openingShares = new Map<string, Promise<void>>();
+
+  function stopSync(): void {
+    sync?.stop();
+    sync = null;
+    syncTripId = null;
+    if (get().syncStatus !== null || get().currentShareId !== null) set({ syncStatus: null, currentShareId: null });
+  }
+
+  function startSync(localId: string, shareId: string): void {
+    stopSync();
+    const engine = new TripSync({
+      api: shareApi,
+      repo: get().repo,
+      clientId: syncClientId,
+      openEvents: (url) => new EventSource(url),
+      onRemoteTrip: (trip, rev) => applyRemoteTrip(localId, trip, rev),
+      onStatus: (status) => {
+        if (sync === engine) set({ syncStatus: status });
+      },
+      onNotice: (message) => set({ toast: message }),
+      onUnlinked: () => {
+        if (sync !== engine) return;
+        sync = null;
+        syncTripId = null;
+        set({ syncStatus: null, currentShareId: null, toast: SHARE_COPY.expired });
+      },
+    });
+    sync = engine;
+    syncTripId = localId;
+    set({ currentShareId: shareId });
+    engine.start(localId, shareId);
+  }
+
+  /** A collaborator's saved trip: store it locally and show it, stale (dirty). */
+  function applyRemoteTrip(localId: string, remote: Trip, remoteRev: number): Promise<void> {
+    const p = persistPromise.then(async () => {
+      if (get().currentTrip?.id !== localId) return;
+      const trip: Trip = { ...remote, id: localId };
+      const localRev = await get().repo.applyRemote(trip, remoteRev);
+      if (get().currentTrip?.id !== localId) return;
+      // Any solve in flight was planning the previous version — drop it.
+      invalidateSolves();
+      set((s) => ({
+        currentTrip: trip,
+        currentTripRev: localRev,
+        trips: s.trips.map((t) => (t.id === localId ? trip : t)),
+        // Undoing past a collaborator's change would silently revert it.
+        past: [],
+        future: [],
+        dirty: true,
+        pendingChanges: s.pendingChanges + 1,
+        solving: false,
+        suggestedBases: [],
+        toast: SHARE_COPY.remoteApplied,
+      }));
+    });
+    persistPromise = p.catch(() => {}) as any;
+    return p;
+  }
 
   return {
     repo: new LocalRepository(),
@@ -693,6 +801,8 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
     dirty: false,
     pendingChanges: 0,
     suggestedBases: [],
+    syncStatus: null,
+    currentShareId: null,
 
     async init() {
       try {
@@ -739,6 +849,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         }
       }
       const trip = emptyTrip(name.trim() || "Untitled trip", dates, baseCoords);
+      stopSync();
       // persist() can't seed `currentTripRev` itself here — `currentTrip` is
       // still whatever was open before (or null), not yet `trip` — so take
       // its returned revision explicitly instead (see persist's doc comment).
@@ -764,6 +875,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
 
     async loadSampleTrip(sample) {
       const trip = "hotels" in sample ? multiHotelSampleTrip(sample) : sampleTrip(sample);
+      stopSync();
       const result = await persist(trip); // see createTrip's comment on why the rev comes from here
       set((s) => ({
         trips: [trip, ...s.trips],
@@ -809,9 +921,15 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         pendingChanges: 0,
       });
       requestSolve({ type: "full" });
+      // Live share: sync this trip if it is shared (stops any previous engine).
+      if (syncTripId !== id) stopSync();
+      const meta = await get().repo.getSyncMeta(id);
+      if (get().currentTrip?.id !== id) return;
+      if (meta && syncTripId !== id) startSync(id, meta.shareId);
     },
 
     closeTrip() {
+      stopSync();
       invalidateSolves(); // invalidate in-flight solves + queued live edits
       solverClient.cancelShadowSolves();
       set({
@@ -842,6 +960,71 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
       // (invalidates in-flight solves, clears undo/redo, solving, suggestions).
       if (get().currentTrip?.id === id) get().closeTrip();
       set((s) => ({ trips: s.trips.filter((t) => t.id !== id) }));
+    },
+
+    async shareTripLive(id) {
+      const repo = get().repo;
+      const meta = await repo.getSyncMeta(id);
+      if (meta) return copyLink(shareUrl(meta.shareId), SHARE_COPY.copied);
+      const trip = get().currentTrip?.id === id ? get().currentTrip : (get().trips.find((t) => t.id === id) ?? (await repo.get(id)));
+      if (!trip) return "Could not share — that trip no longer exists.";
+      const shareId = crypto.randomUUID();
+      try {
+        const { rev } = await shareApi.create(shareId, trip);
+        await repo.linkShare(id, shareId, rev);
+      } catch (e) {
+        const serverCantTakeIt =
+          e instanceof NetworkError ||
+          (e instanceof ApiError && (e.status === 503 || e.status === 413 || e.status === 429 || e.status >= 500));
+        if (!serverCantTakeIt) {
+          return `Could not share the trip (${e instanceof Error ? e.message : String(e)}).`;
+        }
+        // Existing one-time snapshot link (or JSON download when too large).
+        const json = await get().exportTripJson(id);
+        if (!json) return `${SHARE_COPY.fallbackPrefix}and the trip could not be exported.`;
+        return `${SHARE_COPY.fallbackPrefix}${await shareTrip(json, trip.name)}`;
+      }
+      if (get().currentTrip?.id === id) startSync(id, shareId);
+      return copyLink(shareUrl(shareId), SHARE_COPY.created);
+    },
+
+    openSharedLink(shareId) {
+      const running = openingShares.get(shareId);
+      if (running) return running;
+      const p = (async () => {
+        const repo = get().repo;
+        const existing = await repo.findByShareId(shareId);
+        if (existing) {
+          await get().openTrip(existing.id);
+          return;
+        }
+        let got: { trip: unknown; rev: number };
+        try {
+          got = await shareApi.get(shareId);
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 404) set({ toast: SHARE_COPY.expired });
+          else if (e instanceof NetworkError) set({ toast: SHARE_COPY.unreachable });
+          else set({ toast: `Could not open the shared trip (${e instanceof Error ? e.message : String(e)}).` });
+          return;
+        }
+        const rawVersion = Number((got.trip as { schemaVersion?: unknown } | null)?.schemaVersion ?? 0);
+        if (rawVersion > schemaVersion) {
+          set({ toast: SYNC_NOTICES.outdated });
+          return;
+        }
+        let trip: Trip;
+        try {
+          trip = await repo.importJson(JSON.stringify(got.trip));
+          await repo.linkShare(trip.id, shareId, got.rev);
+        } catch (e) {
+          set({ toast: `Could not open the shared trip — invalid trip data (${e instanceof Error ? e.message : String(e)}).` });
+          return;
+        }
+        set((s) => ({ trips: [trip, ...s.trips.filter((t) => t.id !== trip.id)] }));
+        await get().openTrip(trip.id);
+      })().finally(() => openingShares.delete(shareId));
+      openingShares.set(shareId, p);
+      return p;
     },
 
     async exportTripJson(id) {
