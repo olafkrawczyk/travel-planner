@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
+    "dev": "node build.mjs && (node build.mjs --watch & DB_PATH=${DB_PATH:-./dev-trips.db} node --watch dist/main.js)",
     "test": "vitest run"
   },
   "dependencies": {
