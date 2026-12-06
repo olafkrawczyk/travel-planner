@@ -300,3 +300,67 @@ describe("LocalRepository revisions", () => {
     expect(result).toEqual({ rev: 1, conflict: false }); // upgraded cleanly, no false conflict
   });
 });
+
+describe("LocalRepository share sync metadata", () => {
+  let repo: LocalRepository;
+  const SHARE = "11111111-1111-4111-8111-111111111111";
+  beforeEach(() => {
+    repo = new LocalRepository("test-sync-db-" + Math.random());
+  });
+
+  it("put on a linked row keeps shareId and sets pendingPush", async () => {
+    await repo.put(sampleTrip());
+    await repo.linkShare("trip_1", SHARE, 3);
+    expect(await repo.getSyncMeta("trip_1")).toEqual({ shareId: SHARE, remoteRev: 3, pendingPush: false });
+    await repo.put({ ...sampleTrip(), name: "Edited" });
+    expect(await repo.getSyncMeta("trip_1")).toEqual({ shareId: SHARE, remoteRev: 3, pendingPush: true });
+  });
+
+  it("put on an unlinked row leaves no sync meta", async () => {
+    await repo.put(sampleTrip());
+    await repo.put(sampleTrip());
+    expect(await repo.getSyncMeta("trip_1")).toBeUndefined();
+  });
+
+  it("markPushed clears pendingPush and sets remoteRev", async () => {
+    await repo.put(sampleTrip());
+    await repo.linkShare("trip_1", SHARE, 1);
+    await repo.put(sampleTrip());
+    await repo.markPushed("trip_1", 2);
+    expect(await repo.getSyncMeta("trip_1")).toEqual({ shareId: SHARE, remoteRev: 2, pendingPush: false });
+  });
+
+  it("applyRemote writes the trip, bumps rev without conflict, clears pendingPush", async () => {
+    await repo.put(sampleTrip()); // local rev 1
+    await repo.linkShare("trip_1", SHARE, 1);
+    await repo.put(sampleTrip()); // local rev 2, pendingPush
+    const localRev = await repo.applyRemote({ ...sampleTrip(), name: "Remote" }, 7);
+    expect(localRev).toBe(3);
+    const row = await repo.getWithRevision("trip_1");
+    expect(row?.rev).toBe(3);
+    expect(row?.trip.name).toBe("Remote");
+    expect(await repo.getSyncMeta("trip_1")).toEqual({ shareId: SHARE, remoteRev: 7, pendingPush: false });
+  });
+
+  it("findByShareId returns the linked trip; unlinkShare removes it from lookup", async () => {
+    await repo.put(sampleTrip());
+    await repo.linkShare("trip_1", SHARE, 1);
+    expect((await repo.findByShareId(SHARE))?.id).toBe("trip_1");
+    await repo.unlinkShare("trip_1");
+    expect(await repo.findByShareId(SHARE)).toBeUndefined();
+    expect(await repo.getSyncMeta("trip_1")).toBeUndefined();
+    expect((await repo.get("trip_1"))?.id).toBe("trip_1");
+  });
+
+  it("version 1 rows still load after upgrade", async () => {
+    const name = "test-v1-upgrade-" + Math.random();
+    const { default: Dexie } = await import("dexie");
+    const v1 = new Dexie(name);
+    v1.version(1).stores({ trips: "id" });
+    await v1.table("trips").put({ id: "trip_1", json: JSON.stringify(sampleTrip()), rev: 1 });
+    v1.close();
+    const upgraded = new LocalRepository(name);
+    const { trips } = await upgraded.list();
+    expect(trips.map((t) => t.id)).toEqual(["trip_1"]);
+  });
+});

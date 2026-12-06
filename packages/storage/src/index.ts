@@ -4,6 +4,7 @@ export {
   type ListResult,
   type PutResult,
   type TripWithRevision,
+  type SyncMeta,
 } from "./repository";
 export { LocalRepository, computeNextRevision } from "./localRepository";
 export {

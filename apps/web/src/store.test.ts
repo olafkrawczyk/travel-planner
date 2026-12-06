@@ -35,6 +35,18 @@ vi.mock("@app/storage", () => ({
       return { trips: [], failedCount: 0 };
     }
     async delete(): Promise<void> {}
+    async getSyncMeta(): Promise<undefined> {
+      return undefined;
+    }
+    async findByShareId(): Promise<undefined> {
+      return undefined;
+    }
+    async linkShare(): Promise<void> {}
+    async unlinkShare(): Promise<void> {}
+    async markPushed(): Promise<void> {}
+    async applyRemote(): Promise<number> {
+      return 1;
+    }
   },
   // In-memory stand-in for the Dexie-backed OSRM matrix cache (node tests
   // have no IndexedDB; the store module instantiates the cache eagerly).

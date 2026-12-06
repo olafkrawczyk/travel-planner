@@ -6,6 +6,7 @@ import {
   type ListResult,
   type PutResult,
   type TripWithRevision,
+  type SyncMeta,
 } from "./repository";
 
 /** Stored row shape. `rev` is the storage-level revision used for cross-tab
@@ -17,6 +18,10 @@ interface StoredRow {
   id: string;
   json: string;
   rev?: number;
+  /** Live-share link (see `SyncMeta`); absent on unshared trips. */
+  shareId?: string;
+  remoteRev?: number;
+  pendingPush?: boolean;
 }
 
 /**
@@ -53,6 +58,8 @@ export class LocalRepository implements TripRepository {
     // adding it needs no version bump and every pre-existing row keeps
     // loading unchanged (it simply has no `rev` field yet).
     this.db.version(1).stores({ trips: "id" });
+    // v2 indexes `shareId` for `findByShareId`; existing rows need no migration.
+    this.db.version(2).stores({ trips: "id, shareId" });
     this.trips = this.db.table("trips");
   }
 
@@ -96,8 +103,61 @@ export class LocalRepository implements TripRepository {
     return this.db.transaction("rw", this.trips, async () => {
       const existing = await this.trips.get(valid.id);
       const result = computeNextRevision(existing?.rev, expectedRev);
-      await this.trips.put({ id: valid.id, json: JSON.stringify(valid), rev: result.rev });
+      const row: StoredRow = { id: valid.id, json: JSON.stringify(valid), rev: result.rev };
+      if (existing?.shareId) {
+        // Keep the share link; this local edit now awaits a push to the server.
+        row.shareId = existing.shareId;
+        row.remoteRev = existing.remoteRev ?? 0;
+        row.pendingPush = true;
+      }
+      await this.trips.put(row);
       return result;
+    });
+  }
+
+  async getSyncMeta(id: string): Promise<SyncMeta | undefined> {
+    const row = await this.trips.get(id);
+    if (!row?.shareId) return undefined;
+    return { shareId: row.shareId, remoteRev: row.remoteRev ?? 0, pendingPush: row.pendingPush ?? false };
+  }
+
+  async findByShareId(shareId: string): Promise<Trip | undefined> {
+    const row = await this.trips.where("shareId").equals(shareId).first();
+    return row ? safeParse(row.json) : undefined;
+  }
+
+  async linkShare(id: string, shareId: string, remoteRev: number): Promise<void> {
+    const n = await this.trips.update(id, { shareId, remoteRev, pendingPush: false });
+    if (n === 0) throw new RepositoryError(`Trip ${id} not found`);
+  }
+
+  async unlinkShare(id: string): Promise<void> {
+    await this.db.transaction("rw", this.trips, async () => {
+      const row = await this.trips.get(id);
+      if (!row) return;
+      const { shareId: _s, remoteRev: _r, pendingPush: _p, ...rest } = row;
+      await this.trips.put(rest);
+    });
+  }
+
+  async markPushed(id: string, remoteRev: number): Promise<void> {
+    await this.trips.update(id, { remoteRev, pendingPush: false });
+  }
+
+  async applyRemote(trip: Trip, remoteRev: number): Promise<number> {
+    const valid = parseTrip(trip);
+    return this.db.transaction("rw", this.trips, async () => {
+      const existing = await this.trips.get(valid.id);
+      const rev = (existing?.rev ?? 0) + 1;
+      await this.trips.put({
+        id: valid.id,
+        json: JSON.stringify(valid),
+        rev,
+        shareId: existing?.shareId,
+        remoteRev,
+        pendingPush: false,
+      });
+      return rev;
     });
   }
 

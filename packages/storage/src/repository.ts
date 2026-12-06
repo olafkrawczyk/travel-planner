@@ -50,6 +50,18 @@ export interface PutResult {
 }
 
 /**
+ * Live-share link for a stored trip (storage metadata — never part of the
+ * `Trip` document). `remoteRev` is the server revision this copy last
+ * matched; `pendingPush` is true while a local edit hasn't been acknowledged
+ * by the server (survives reloads, so offline edits are pushed later).
+ */
+export interface SyncMeta {
+  shareId: string;
+  remoteRev: number;
+  pendingPush: boolean;
+}
+
+/**
  * Persistence boundary for trips. The UI and solver never touch IndexedDB (or
  * any other backend) directly — a future remote implementation can replace
  * `LocalRepository` without changes to callers.
@@ -83,4 +95,21 @@ export interface TripRepository {
   exportJson(id: string): Promise<string>;
   /** Parse + validate a JSON string and store it. Rejects invalid files. */
   importJson(json: string): Promise<Trip>;
+  /** Share link for this trip, if it is shared. */
+  getSyncMeta(id: string): Promise<SyncMeta | undefined>;
+  /** The local trip linked to a share id, if any. */
+  findByShareId(shareId: string): Promise<Trip | undefined>;
+  /** Link a stored trip to a server share (pendingPush = false). */
+  linkShare(id: string, shareId: string, remoteRev: number): Promise<void>;
+  /** Remove the share link (the trip itself stays). */
+  unlinkShare(id: string): Promise<void>;
+  /** The server acknowledged this copy at `remoteRev`; clears pendingPush. */
+  markPushed(id: string, remoteRev: number): Promise<void>;
+  /**
+   * Store a trip received from the server. `trip.id` must be the LOCAL id.
+   * No `expectedRev` check (a remote apply is never a cross-tab clobber);
+   * bumps the local revision, sets `remoteRev`, clears pendingPush, keeps
+   * the share link. Returns the new local revision.
+   */
+  applyRemote(trip: Trip, remoteRev: number): Promise<number>;
 }
