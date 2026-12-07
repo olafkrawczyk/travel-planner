@@ -355,7 +355,7 @@ let toastSeq = 0;
 const SHARE_COPY = {
   created: "Link copied — anyone with it can edit",
   copied: "Link copied",
-  remoteApplied: "Trip updated by a collaborator — Regenerate to re-plan",
+  remoteApplied: "Trip updated by a collaborator",
   expired: "This shared trip has expired or doesn't exist",
   unreachable: "Couldn't reach the server",
   fallbackPrefix: "Live sharing is unavailable right now — ",
@@ -759,7 +759,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
   }
 
   /**
-   * A collaborator's saved trip: store it locally and show it, stale (dirty).
+   * A collaborator's saved trip: store it locally, show it and re-plan it.
    * Resolves false (declined) when a local edit of this trip is being saved
    * or lands meanwhile — that edit is pushed afterwards and wins.
    */
@@ -804,6 +804,8 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         suggestedBases: [],
         toast: SHARE_COPY.remoteApplied,
       }));
+      // Re-plan the collaborator's version, as if Regenerate were pressed.
+      requestSolve({ type: "full" });
       return true;
     });
     persistPromise = p.catch(() => {}) as any;

@@ -217,10 +217,11 @@ Active only while a shared trip is the open trip.
     land later and win — last write wins, consistent both ways);
   - otherwise: overwrite `id` with the local id, persist locally (without
     triggering outbound sync), replace `currentTrip`, set `remoteRev`,
-    mark `dirty` (itinerary stays visible but stale; user regenerates),
     clear the undo/redo stacks (`past`/`future`) — undoing past a
-    collaborator's change would silently revert it — and toast
-    "Trip updated by a collaborator — Regenerate to re-plan".
+    collaborator's change would silently revert it — toast
+    "Trip updated by a collaborator", and start a full solve (same as
+    Regenerate), superseding any solve in flight. (Changed 2026-12-07:
+    originally only marked `dirty` and left regenerating to the user.)
 - **Reconnect / offline:** `EventSource` reconnects on its own. On (re)open
   (`hello` event), compare server `rev` with `remoteRev`: if this tab has
   unsent changes, push them (they win); else if server is ahead, `GET` and
@@ -288,7 +289,7 @@ calls, all configurable via env vars:
   409 duplicate, conflict flag, SSE broadcast to a second subscriber).
 - Client: sync module with mocked `fetch`/`EventSource` — echo suppression,
   stale-rev ignore, pending-local-save ignore, debounce coalescing,
-  reconnect push/pull, remote apply clears undo and marks dirty.
+  reconnect push/pull, remote apply clears undo and regenerates.
 - Storage: `shareId`/`remoteRev` round-trip; Dexie schema version bump
   keeps existing rows.
 

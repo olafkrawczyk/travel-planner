@@ -279,22 +279,43 @@ describe("sync lifecycle", () => {
     expect(useStore.getState().syncStatus).toBeNull();
   });
 
-  it("remote trip replaces currentTrip, clears undo/redo, marks dirty and toasts", async () => {
+  it("remote trip replaces currentTrip, clears undo/redo, regenerates and toasts", async () => {
     const trip = makeTrip("Mine");
     await seed(trip, true);
     await useStore.getState().openTrip(trip.id);
     useStore.setState({ past: [trip], future: [trip], dirty: false, pendingChanges: 0 });
+    h.solve.mockClear();
     const remote = { ...trip, id: "trip_on_someone_elses_device", name: "Theirs" };
     await lastSync().deps.onRemoteTrip(remote, 5);
     const s = useStore.getState();
+    expect(h.solve).toHaveBeenCalledTimes(1);
+    expect((h.solve.mock.calls[0]?.[0] as Trip).name).toBe("Theirs");
+    expect(s.solving).toBe(true);
     expect(s.currentTrip?.name).toBe("Theirs");
     expect(s.currentTrip?.id).toBe(trip.id);
     expect(s.trips.find((t) => t.id === trip.id)?.name).toBe("Theirs");
     expect(s.past).toEqual([]);
     expect(s.future).toEqual([]);
-    expect(s.dirty).toBe(true);
-    expect(s.toast).toBe("Trip updated by a collaborator — Regenerate to re-plan");
+    expect(s.dirty).toBe(false);
+    expect(s.toast).toBe("Trip updated by a collaborator");
     expect(repo.trips.get(trip.id)?.trip.name).toBe("Theirs");
+  });
+
+  it("a declined collaborator update does not start a solve", async () => {
+    const trip = makeTrip("Mine");
+    await seed(trip, true);
+    await useStore.getState().openTrip(trip.id);
+    h.solve.mockClear();
+    let release!: () => void;
+    repo.putGate = new Promise((r) => (release = r)); // local save stays in flight
+    useStore.getState().mutateTrip((d) => {
+      d.name = "Mine edited";
+    });
+    const applied = lastSync().deps.onRemoteTrip({ ...trip, name: "Theirs" }, 2);
+    repo.putGate = null;
+    release();
+    expect(await applied).toBe(false);
+    expect(h.solve).not.toHaveBeenCalled();
   });
 
   it("a collaborator's update arriving while a local edit is still being saved does not overwrite it", async () => {
@@ -345,7 +366,7 @@ describe("sync lifecycle", () => {
     expect(useStore.getState().currentTripRev).toBe(repo.trips.get(trip.id)?.rev);
   });
 
-  it("a solve in flight when a remote update lands does not clear dirty or overwrite the trip", async () => {
+  it("a solve in flight when a remote update lands is superseded by a solve of the remote trip", async () => {
     let finish!: (it: unknown) => void;
     h.solve.mockImplementationOnce((...args: unknown[]) => {
       const onDone = args[3] as (it: unknown) => void;
@@ -355,12 +376,16 @@ describe("sync lifecycle", () => {
     const trip = makeTrip("Mine");
     await seed(trip, true);
     await useStore.getState().openTrip(trip.id); // starts the (held) solve
+    h.solve.mockClear();
     await lastSync().deps.onRemoteTrip({ ...trip, name: "Theirs" }, 2);
     finish({ days: [], unscheduled: [], stats: { totalTravelMin: 0, totalWaitMin: 0, score: 0 } });
     const s = useStore.getState();
-    expect(s.dirty).toBe(true);
+    expect(h.solve).toHaveBeenCalledTimes(1);
+    expect((h.solve.mock.calls[0]?.[0] as Trip).name).toBe("Theirs");
+    // The stale result is ignored; the new solve is still running.
+    expect(s.solving).toBe(true);
+    expect(s.itinerary).toBeNull();
     expect(s.currentTrip?.name).toBe("Theirs");
-    expect(s.solving).toBe(false);
   });
 
   it("switching or closing trips stops the sync engine", async () => {
