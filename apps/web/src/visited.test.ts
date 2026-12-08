@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { produce } from "immer";
+import { parseTrip, type Place, type Trip } from "@app/domain";
 import { multiHotelSampleTrip } from "./tripFactory";
 import { tokyoHakoneSample } from "./samples/tokyo-hakone";
 import { isVisited, onlyVisitedChanged } from "./visited";
@@ -31,5 +33,62 @@ describe("visited", () => {
       places: a.places.map((p, i) => (i === 0 ? { ...p, name: "Renamed" } : p)),
     };
     expect(onlyVisitedChanged(a, b)).toBe(false);
+  });
+
+  describe("canonical comparison (parsed remote vs locally edited trip)", () => {
+    /** A trip as loaded from storage, then edited in the session the way the store does it. */
+    function locallyEdited(): Trip {
+      const loaded = parseTrip(JSON.parse(JSON.stringify(tokyoHakoneTrip())));
+      return produce(loaded, (d) => {
+        d.days[0]!.locked = true;
+        // Object literal in a different key order than PlaceSchema, no optional fields.
+        const literal = {
+          priority: 2,
+          dwellMin: 60,
+          category: "museum",
+          lng: 139.7,
+          lat: 35.6,
+          name: "Local literal",
+          id: "p_literal",
+        } satisfies Place;
+        d.places.push(literal);
+        // A settings object rebuilt with a different key order.
+        const { walkSpeedKmh, ...restSettings } = d.settings;
+        d.settings = { ...restSettings, walkSpeedKmh } as Trip["settings"];
+      });
+    }
+    /** What a collaborator's push looks like after the sync layer's parseTrip. */
+    const remoteOf = (t: Trip, visited: string[], updatedAt = "2030-01-01T00:00:00.000Z"): Trip =>
+      parseTrip({ ...JSON.parse(JSON.stringify(t)), visitedPlaceIds: visited, updatedAt });
+
+    it("is true when the only difference beyond key order is a visited id", () => {
+      const local = locallyEdited();
+      const remote = remoteOf(local, [local.places[0]!.id]);
+      expect(JSON.stringify(local)).not.toBe(JSON.stringify({ ...remote, visitedPlaceIds: [], updatedAt: local.updatedAt }));
+      expect(onlyVisitedChanged(local, remote)).toBe(true);
+      expect(onlyVisitedChanged(remote, local)).toBe(true);
+    });
+
+    it("treats an explicit undefined optional field like an absent one", () => {
+      const local = produce(locallyEdited(), (d) => {
+        d.places[0]!.notes = undefined;
+      });
+      expect(onlyVisitedChanged(local, remoteOf(local, ["x"]))).toBe(true);
+    });
+
+    it("is still false when something else really changed", () => {
+      const local = locallyEdited();
+      const remote = produce(remoteOf(local, [local.places[0]!.id]), (d) => {
+        d.days[0]!.locked = false;
+      });
+      expect(onlyVisitedChanged(local, remote)).toBe(false);
+    });
+
+    it("is false when only key order differs (nothing changed)", () => {
+      const local = locallyEdited();
+      const remote = remoteOf(local, local.visitedPlaceIds, local.updatedAt);
+      expect(JSON.stringify(local)).not.toBe(JSON.stringify(remote));
+      expect(onlyVisitedChanged(local, remote)).toBe(false);
+    });
   });
 });

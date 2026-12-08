@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Trip } from "@app/domain";
+import { parseTrip, type Trip } from "@app/domain";
 
 const h = vi.hoisted(() => {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -318,6 +318,47 @@ describe("sync lifecycle", () => {
     expect(s.dirty).toBe(false);
     expect(s.pendingChanges).toBe(0);
     expect(s.past).toEqual([]);
+  });
+
+  it("a collaborator's visited-only change is silent after local store edits (parsed remote)", async () => {
+    const trip = makeTrip("Mine");
+    await seed(trip, true);
+    await useStore.getState().openTrip(trip.id);
+    // Edit through store actions: a place from an object literal (key order
+    // unlike PlaceSchema) and a day lock set via immer.
+    useStore.getState().addPlace({
+      priority: 2,
+      dwellMin: 45,
+      category: "museum",
+      lng: 139.7,
+      lat: 35.6,
+      name: "Literal place",
+      id: "p_lit",
+    });
+    useStore.getState().mutateTrip((d) => {
+      d.days[0]!.locked = true;
+    });
+    const local = useStore.getState().currentTrip!;
+    await new Promise((r) => setTimeout(r, 0)); // let the local saves land
+    // ...and let those edits have been pushed, so the remote revision applies.
+    repo.meta.set(trip.id, { shareId: SHARE, remoteRev: 1, pendingPush: false });
+    useStore.setState({ dirty: false, pendingChanges: 0, toast: null, toasts: [] });
+    const pastBefore = useStore.getState().past;
+    expect(pastBefore.length).toBeGreaterThan(0);
+    h.solve.mockClear();
+    // What TripSync hands over: the collaborator's copy run through parseTrip.
+    const remote = parseTrip({
+      ...JSON.parse(JSON.stringify(local)),
+      visitedPlaceIds: ["p_lit"],
+      updatedAt: "2030-01-01T00:00:00.000Z",
+    });
+    await lastSync().deps.onRemoteTrip(remote, 5);
+    const s = useStore.getState();
+    expect(s.currentTrip?.visitedPlaceIds).toEqual(["p_lit"]);
+    expect(h.solve).not.toHaveBeenCalled();
+    expect(s.toast).toBeNull();
+    expect(s.dirty).toBe(false);
+    expect(s.pendingChanges).toBe(0);
   });
 
   it("a visited change together with another edit toasts and regenerates", async () => {
