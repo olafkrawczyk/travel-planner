@@ -3,6 +3,8 @@ import { newTripId } from "@app/domain";
 import { useStore } from "./store";
 import { TripList } from "./components/TripList";
 import { TripScreen } from "./components/TripScreen";
+import { MobileTripScreen } from "./components/phone/MobileTripScreen";
+import { useIsPhone } from "./phone/layout";
 import { DevPanel } from "./components/DevPanel";
 import { LiveRegion } from "./components/LiveRegion";
 import { ToastStack } from "./components/ToastStack";
@@ -164,6 +166,8 @@ export function App() {
   const toggleDevPanel = useStore((s) => s.toggleDevPanel);
   const importTripJson = useStore((s) => s.importTripJson);
   const openSharedLink = useStore((s) => s.openSharedLink);
+  // Phone vs desktop/tablet trip screen; re-evaluated on rotation/resize.
+  const isPhone = useIsPhone();
 
   useEffect(() => {
     void init();
@@ -240,7 +244,7 @@ export function App() {
        *  and a save-failure or solve-failure toast should still be visible
        *  even if TripScreen/TripList itself crashes. */}
       <ErrorBoundary fallback={(props) => <AppCrashFallback {...props} />}>
-        {currentTrip ? <TripScreen /> : <TripList />}
+        {currentTrip ? isPhone ? <MobileTripScreen /> : <TripScreen /> : <TripList />}
       </ErrorBoundary>
       <DevPanel />
       <ToastStack />

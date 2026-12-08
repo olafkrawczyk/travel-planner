@@ -1,0 +1,470 @@
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
+import { useStore } from "../../store";
+import { MapView } from "../MapView";
+import { PlaceEditor } from "../PlaceEditor";
+import { SyncBadge } from "../SyncBadge";
+import { formatDuration } from "../../format";
+import { downloadJson } from "../../share";
+import { generateUsingClusterFirst } from "../../generateClusterFirst";
+import { useIsLandscapePhone } from "../../phone/layout";
+import { releaseSnap, snapHeightPx, tapSnap, type Snap } from "../../phone/sheetSnap";
+import { computePeek, defaultDayIndex, localTodayIso } from "../../phone/peek";
+import { ActionSheet } from "./ActionSheet";
+import { DayChips } from "./DayChips";
+import { PeekCard } from "./PeekCard";
+
+/** Full-screen editing pages opened from the sheet/menu (Task 9 fills them in). */
+type PhonePage = null | "addPlace" | "stays" | { daySettings: number };
+
+const SNAP_ORDER: Snap[] = ["peek", "half", "full"];
+/** Movement below this is a tap on the handle (cycles snaps), not a drag. */
+const TAP_SLOP_PX = 6;
+/** Peek height before the peek block has been measured. */
+const FALLBACK_PEEK_PX = 200;
+
+function BackIcon() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="15 18 9 12 15 6" />
+    </svg>
+  );
+}
+
+function MoreIcon() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <circle cx="5" cy="12" r="2" />
+      <circle cx="12" cy="12" r="2" />
+      <circle cx="19" cy="12" r="2" />
+    </svg>
+  );
+}
+
+function PlusIcon() {
+  return (
+    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" aria-hidden="true">
+      <line x1="12" y1="5" x2="12" y2="19" />
+      <line x1="5" y1="12" x2="19" y2="12" />
+    </svg>
+  );
+}
+
+function ChevronRightIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="9 18 15 12 9 6" />
+    </svg>
+  );
+}
+
+/** Phone trip screen: top bar, full-bleed map, and a snapping bottom sheet
+ *  (portrait) or left side panel (landscape) with day chips, the "Next up"
+ *  peek card and the selected day's stops. */
+export function MobileTripScreen() {
+  const trip = useStore((s) => s.currentTrip);
+  const itinerary = useStore((s) => s.itinerary);
+  const solving = useStore((s) => s.solving);
+  const dirty = useStore((s) => s.dirty);
+  const pendingChanges = useStore((s) => s.pendingChanges);
+  const saveState = useStore((s) => s.saveState);
+  const saveError = useStore((s) => s.saveError);
+  const past = useStore((s) => s.past);
+  const future = useStore((s) => s.future);
+  const mutateTrip = useStore((s) => s.mutateTrip);
+  const undo = useStore((s) => s.undo);
+  const redo = useStore((s) => s.redo);
+  const regenerate = useStore((s) => s.regenerate);
+  const closeTrip = useStore((s) => s.closeTrip);
+  const focusDay = useStore((s) => s.focusDay);
+  const shareTripLive = useStore((s) => s.shareTripLive);
+  const exportTripJson = useStore((s) => s.exportTripJson);
+  const importTripJson = useStore((s) => s.importTripJson);
+  const setToast = useStore((s) => s.setToast);
+  const setMapBottomInset = useStore((s) => s.setMapBottomInset);
+  const setMapLeftInset = useStore((s) => s.setMapLeftInset);
+
+  const isLandscape = useIsLandscapePhone();
+  const todayIso = localTodayIso();
+
+  const [selectedDayIndex, setSelectedDayIndex] = useState(() =>
+    trip ? defaultDayIndex(trip, localTodayIso()) : 0,
+  );
+  const [snap, setSnap] = useState<Snap>("peek");
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [page, setPage] = useState<PhonePage>(null);
+
+  // Layout measurements driving the snap heights.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const topBarRef = useRef<HTMLElement>(null);
+  const sheetRef = useRef<HTMLElement>(null);
+  const peekRef = useRef<HTMLDivElement>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [layout, setLayout] = useState({ viewportH: 0, topBarH: 0, peekH: FALLBACK_PEEK_PX, sheetW: 0 });
+
+  useLayoutEffect(() => {
+    const measure = () => {
+      const root = rootRef.current;
+      const sheet = sheetRef.current;
+      if (!root || !sheet) return;
+      const padBottom = parseFloat(getComputedStyle(sheet).paddingBottom) || 0;
+      const next = {
+        viewportH: root.clientHeight,
+        topBarH: topBarRef.current?.offsetHeight ?? 0,
+        peekH: (peekRef.current?.offsetHeight ?? FALLBACK_PEEK_PX) + padBottom,
+        sheetW: sheet.offsetWidth,
+      };
+      setLayout((prev) =>
+        prev.viewportH === next.viewportH &&
+        prev.topBarH === next.topBarH &&
+        prev.peekH === next.peekH &&
+        prev.sheetW === next.sheetW
+          ? prev
+          : next,
+      );
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    for (const el of [rootRef.current, topBarRef.current, peekRef.current]) if (el) ro?.observe(el);
+    return () => {
+      window.removeEventListener("resize", measure);
+      ro?.disconnect();
+    };
+  }, [isLandscape]);
+
+  const heights: Record<Snap, number> = {
+    peek: snapHeightPx("peek", layout.viewportH, layout.topBarH, layout.peekH),
+    half: snapHeightPx("half", layout.viewportH, layout.topBarH, layout.peekH),
+    full: snapHeightPx("full", layout.viewportH, layout.topBarH, layout.peekH),
+  };
+
+  // Live drag height (px) while the handle is being dragged; null when settled.
+  const [dragHeight, setDragHeight] = useState<number | null>(null);
+  const dragRef = useRef<{ startY: number; startH: number; lastY: number; lastT: number; v: number; moved: boolean } | null>(null);
+  const sheetHeight = dragHeight ?? heights[snap];
+
+  // Tell the map how much of it the sheet/panel covers, so fitted days stay
+  // visible. At "full" the map is hidden anyway — keep the half inset (a full
+  // inset would leave fitBounds no room at all).
+  const insetPx = snap === "full" ? heights.half : heights[snap];
+  useEffect(() => {
+    if (isLandscape) {
+      setMapBottomInset(null);
+      setMapLeftInset(layout.sheetW);
+    } else {
+      setMapLeftInset(null);
+      setMapBottomInset(insetPx);
+    }
+  }, [isLandscape, insetPx, layout.sheetW, setMapBottomInset, setMapLeftInset]);
+  useEffect(
+    () => () => {
+      setMapBottomInset(null);
+      setMapLeftInset(null);
+    },
+    [setMapBottomInset, setMapLeftInset],
+  );
+
+  // Default day (today, else day 1) on open; frame it on the map.
+  const tripId = trip?.id;
+  useEffect(() => {
+    const t = useStore.getState().currentTrip;
+    if (!t) return;
+    const i = defaultDayIndex(t, localTodayIso());
+    setSelectedDayIndex(i);
+    const day = t.days[i];
+    if (day) focusDay(day.id);
+  }, [tripId, focusDay]);
+
+  // Rotation moves the covered area (bottom sheet ↔ left panel): re-frame the day.
+  const selectedDayId = trip?.days[selectedDayIndex]?.id;
+  const prevLandscapeRef = useRef(isLandscape);
+  useEffect(() => {
+    if (prevLandscapeRef.current === isLandscape) return;
+    prevLandscapeRef.current = isLandscape;
+    if (selectedDayId) focusDay(selectedDayId);
+  }, [isLandscape, selectedDayId, focusDay]);
+
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
+
+  if (!trip) return null;
+  const dayIndex = Math.min(selectedDayIndex, Math.max(0, trip.days.length - 1));
+  const peek = computePeek({ trip, itinerary, dayIndex, todayIso, dirty });
+  const stats = itinerary?.stats;
+  const carOnly = trip.settings.carOnly ?? false;
+
+  function selectDay(i: number) {
+    setSelectedDayIndex(i);
+    const day = trip!.days[i];
+    if (day) focusDay(day.id);
+  }
+
+  function setCarOnly(value: boolean) {
+    mutateTrip((draft) => {
+      draft.settings.carOnly = value;
+    });
+  }
+
+  async function handleShare() {
+    setToast(await shareTripLive(trip!.id));
+  }
+
+  async function handleExport() {
+    const json = await exportTripJson(trip!.id);
+    if (json) downloadJson(json, `${trip!.name.replace(/[^\w-]+/g, "_")}.json`);
+  }
+
+  async function handleImportFile(file: File) {
+    await importTripJson(await file.text());
+  }
+
+  /** Run a menu action and close the menu. */
+  function act(fn: () => void) {
+    return () => {
+      setMenuOpen(false);
+      fn();
+    };
+  }
+
+  // ---- Sheet handle: tap cycles snaps, drag + release snaps by velocity ----
+  function handlePointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const now = e.timeStamp;
+    dragRef.current = { startY: e.clientY, startH: heights[snap], lastY: e.clientY, lastT: now, v: 0, moved: false };
+  }
+  function handlePointerMove(e: ReactPointerEvent<HTMLDivElement>) {
+    const d = dragRef.current;
+    if (!d) return;
+    if (!d.moved && Math.abs(e.clientY - d.startY) < TAP_SLOP_PX) return;
+    d.moved = true;
+    const dt = e.timeStamp - d.lastT;
+    // Positive velocity = sheet growing = finger moving up.
+    if (dt > 0) d.v = (d.lastY - e.clientY) / dt;
+    d.lastY = e.clientY;
+    d.lastT = e.timeStamp;
+    const h = d.startH + (d.startY - e.clientY);
+    setDragHeight(Math.min(heights.full, Math.max(heights.peek, h)));
+  }
+  function handlePointerUp(e: ReactPointerEvent<HTMLDivElement>) {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    if (!d) return;
+    if (!d.moved) {
+      setSnap(tapSnap(snap));
+    } else {
+      // A pause before lifting the finger is not a flick.
+      const v = e.timeStamp - d.lastT > 100 ? 0 : d.v;
+      setSnap(releaseSnap(dragHeight ?? d.startH, v, heights));
+    }
+    setDragHeight(null);
+  }
+  function handlePointerCancel() {
+    dragRef.current = null;
+    setDragHeight(null);
+  }
+  function handleHandleKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
+    const i = SNAP_ORDER.indexOf(snap);
+    let next: Snap | undefined;
+    if (e.key === "ArrowUp") next = SNAP_ORDER[Math.min(SNAP_ORDER.length - 1, i + 1)];
+    else if (e.key === "ArrowDown") next = SNAP_ORDER[Math.max(0, i - 1)];
+    else if (e.key === "Home") next = "peek";
+    else if (e.key === "End") next = "full";
+    else if (e.key === "Enter" || e.key === " ") next = tapSnap(snap);
+    if (!next) return;
+    e.preventDefault();
+    setSnap(next);
+  }
+
+  return (
+    <div className={"phone-trip" + (isLandscape ? " landscape" : "")} ref={rootRef}>
+      <header className="phone-topbar" ref={topBarRef}>
+        <button type="button" className="phone-icon-btn" onClick={closeTrip} aria-label="Back to trips">
+          <BackIcon />
+        </button>
+        <h1 className="phone-trip-name" title={trip.name}>{trip.name}</h1>
+        {solving && <span className="spinner" role="status" aria-label="Planning…" title="Solver running" />}
+        <SyncBadge />
+        {saveState === "error" && (
+          <span className="phone-save-error" role="img" aria-label={`Not saved: ${saveError ?? ""}`} title={`Not saved: ${saveError ?? ""}`} />
+        )}
+        <button
+          type="button"
+          className="phone-icon-btn"
+          onClick={() => setMenuOpen(true)}
+          aria-label="Trip menu"
+          aria-haspopup="dialog"
+          aria-expanded={menuOpen}
+        >
+          <MoreIcon />
+        </button>
+      </header>
+
+      <div className="phone-trip-body">
+        <div className="phone-map">
+          <MapView />
+        </div>
+
+        {(isLandscape || snap !== "full") && (
+          <button
+            type="button"
+            className="phone-fab"
+            style={isLandscape ? undefined : { bottom: sheetHeight + 12 }}
+            onClick={() => setPage("addPlace")}
+            aria-label="Add place"
+          >
+            <PlusIcon />
+          </button>
+        )}
+
+        <section
+          ref={sheetRef}
+          className={"phone-sheet" + (dragHeight !== null ? " dragging" : "") + (snap === "full" ? " full" : "")}
+          style={isLandscape ? undefined : { height: sheetHeight }}
+          aria-label="Itinerary"
+        >
+          <div className="phone-sheet-peek" ref={peekRef}>
+            {!isLandscape && (
+              <div
+                className="phone-sheet-handle"
+                role="separator"
+                aria-orientation="horizontal"
+                aria-label="Resize itinerary sheet"
+                aria-valuemin={0}
+                aria-valuemax={2}
+                aria-valuenow={SNAP_ORDER.indexOf(snap)}
+                aria-valuetext={snap}
+                tabIndex={0}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerCancel}
+                onKeyDown={handleHandleKeyDown}
+              />
+            )}
+            {dirty && (
+              <div className="phone-regen-banner">
+                <span>
+                  {pendingChanges} change{pendingChanges === 1 ? "" : "s"} not planned yet
+                </span>
+                <button type="button" onClick={regenerate} disabled={solving}>
+                  Regenerate
+                </button>
+              </div>
+            )}
+            <DayChips days={trip.days} selectedIndex={dayIndex} todayIso={todayIso} onSelect={selectDay} />
+            <PeekCard peek={peek} trip={trip} dayIndex={dayIndex} solving={solving} onRegenerate={regenerate} />
+          </div>
+          <div className="phone-sheet-body">
+            {/* Task 8: <PhoneDayList dayIndex={dayIndex}
+                onOpenDaySettings={(i) => setPage({ daySettings: i })}
+                onEditPlace={(id) => openPlaceEditor(id)} /> */}
+            <div className="phone-daylist-placeholder" />
+          </div>
+        </section>
+      </div>
+
+      <ActionSheet open={menuOpen} onClose={closeMenu} title="Trip menu">
+        <div className="action-sheet-info tnum">
+          {stats ? (
+            <>
+              <span>
+                <strong>{formatDuration(stats.totalTravelMin)}</strong> travel
+              </span>
+              <span>
+                <strong>{formatDuration(stats.totalWaitMin)}</strong> wait
+              </span>
+            </>
+          ) : (
+            <span>Planning…</span>
+          )}
+        </div>
+        <div className="action-sheet-item mode-toggle" role="radiogroup" aria-label="Travel mode">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={!carOnly}
+            className={"mode-toggle-option" + (!carOnly ? " active" : "")}
+            onClick={() => setCarOnly(false)}
+          >
+            Walk
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={carOnly}
+            className={"mode-toggle-option" + (carOnly ? " active" : "")}
+            onClick={() => setCarOnly(true)}
+          >
+            Car
+          </button>
+        </div>
+        <button type="button" className="action-sheet-item" onClick={undo} disabled={past.length === 0}>
+          Undo
+        </button>
+        <button type="button" className="action-sheet-item" onClick={redo} disabled={future.length === 0}>
+          Redo
+        </button>
+        <button type="button" className="action-sheet-item" onClick={act(regenerate)} disabled={solving}>
+          Regenerate
+        </button>
+        <button
+          type="button"
+          className="action-sheet-item"
+          onClick={act(() => generateUsingClusterFirst({ mutateTrip, regenerate }))}
+          disabled={solving}
+        >
+          Generate using clusterFirst
+        </button>
+        <button type="button" className="action-sheet-item" onClick={act(() => setPage("stays"))}>
+          Stays &amp; rentals
+          <ChevronRightIcon />
+        </button>
+        <button type="button" className="action-sheet-item" onClick={act(() => void handleShare())}>
+          Share
+        </button>
+        <button type="button" className="action-sheet-item" onClick={act(() => void handleExport())}>
+          Export JSON
+        </button>
+        <button type="button" className="action-sheet-item" onClick={act(() => fileRef.current?.click())}>
+          Import…
+        </button>
+      </ActionSheet>
+      <input
+        ref={fileRef}
+        type="file"
+        accept="application/json,.json"
+        hidden
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleImportFile(f);
+          e.target.value = "";
+        }}
+      />
+
+      {page !== null && (
+        // Placeholder until Task 9's full-screen pages (Add place, Stays &
+        // rentals, Day settings) replace it.
+        <div className="phone-page" role="dialog" aria-modal="true" aria-label="Coming soon">
+          <header className="phone-topbar">
+            <button type="button" className="phone-icon-btn" onClick={() => setPage(null)} aria-label="Back">
+              <BackIcon />
+            </button>
+            <h1 className="phone-trip-name">
+              {page === "addPlace" ? "Add place" : page === "stays" ? "Stays & rentals" : "Day settings"}
+            </h1>
+          </header>
+        </div>
+      )}
+
+      <PlaceEditor />
+    </div>
+  );
+}

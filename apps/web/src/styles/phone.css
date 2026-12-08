@@ -5,3 +5,389 @@
   --safe-left: env(safe-area-inset-left, 0px);
   --touch: 44px;
 }
+
+/* ---- Phone trip screen (MobileTripScreen) ------------------------------ */
+.phone-trip {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  overflow: hidden;
+  isolation: isolate; /* keep map/sheet z-indices local; toasts stay above */
+  background: var(--bg-app);
+}
+
+.phone-topbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+  padding: var(--safe-top) calc(var(--safe-right) + var(--space-1)) 0 calc(var(--safe-left) + var(--space-1));
+  min-height: calc(var(--touch) + var(--safe-top) + var(--space-1));
+  box-sizing: border-box;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-strong);
+  position: relative;
+  z-index: 5;
+}
+.phone-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: var(--touch);
+  height: var(--touch);
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+}
+.phone-trip-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--text-lg);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.phone-topbar > .spinner,
+.phone-topbar > .sync-badge { flex-shrink: 0; }
+.phone-topbar > .sync-badge { max-width: 30vw; overflow: hidden; text-overflow: ellipsis; }
+.phone-save-error {
+  flex-shrink: 0;
+  width: 10px;
+  height: 10px;
+  margin: 0 var(--space-1);
+  border-radius: var(--radius-full);
+  background: var(--danger);
+}
+
+.phone-trip-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+.phone-map {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  z-index: 0;
+  -webkit-touch-callout: none; /* long-press adds a place, not the iOS callout */
+  user-select: none;
+  -webkit-user-select: none;
+}
+.phone-map .map-toggle-bases { right: calc(var(--safe-right) + var(--space-3)); }
+
+/* Collapsed attribution: an "i" button that expands the credit line. */
+.map-attribution-collapsible {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-1);
+  padding: 0;
+}
+.map-attribution-toggle {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--text);
+  font: italic 700 var(--text-sm) / 1 Georgia, serif;
+  position: relative;
+}
+.map-attribution-toggle::after { content: ""; position: absolute; inset: -8px; } /* 44px hit area */
+.map-attribution-text { display: none; padding: 5px var(--space-2) 5px 0; }
+.map-attribution-collapsible.expanded .map-attribution-text { display: inline; }
+.map-attribution-collapsible:not(.expanded) { border-radius: var(--radius-full); }
+
+.phone-fab {
+  position: absolute;
+  right: calc(var(--safe-right) + var(--space-4));
+  bottom: calc(var(--safe-bottom) + var(--space-4));
+  z-index: 3;
+  width: 52px;
+  height: 52px;
+  border-radius: var(--radius-full);
+  border: none;
+  background: var(--accent);
+  color: var(--text-inverse);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.25);
+  transition: bottom 0.2s ease;
+}
+.phone-trip-body:has(.phone-sheet.dragging) .phone-fab { transition: none; }
+
+/* Portrait: snapping bottom sheet. Height is set inline (snap or drag). */
+.phone-sheet {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
+  padding: 0 var(--safe-right) var(--safe-bottom) var(--safe-left);
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border);
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  box-shadow: 0 -4px 16px rgb(0 0 0 / 0.12);
+  transition: height 0.22s ease;
+}
+.phone-sheet.dragging { transition: none; }
+.phone-sheet-peek { flex-shrink: 0; padding-bottom: var(--space-2); }
+.phone-sheet-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--touch);
+  margin-bottom: calc(var(--space-2) * -1);
+  cursor: ns-resize;
+  touch-action: none;
+}
+.phone-sheet-handle::before {
+  content: "";
+  width: 40px;
+  height: 5px;
+  border-radius: var(--radius-full);
+  background: var(--border-strong);
+}
+.phone-sheet-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; }
+.phone-sheet-body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  border-top: 1px solid var(--border);
+}
+.phone-sheet.full .phone-sheet-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Landscape: the sheet becomes a full-height left panel. */
+.phone-trip.landscape .phone-sheet {
+  top: 0;
+  right: auto;
+  width: 45vw;
+  height: auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-2) 0 var(--safe-bottom) var(--safe-left);
+  border-top: none;
+  border-right: 1px solid var(--border-strong);
+  border-radius: 0;
+  box-shadow: 2px 0 12px rgb(0 0 0 / 0.1);
+  transition: none;
+}
+.phone-trip.landscape .phone-sheet-body { overflow: visible; flex: none; }
+
+.phone-regen-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin: var(--space-2) var(--space-3) 0;
+  padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3);
+  border: 1px solid var(--warning);
+  border-radius: var(--radius-md);
+  background: var(--warning-subtle);
+  color: var(--warning-text);
+  font-size: var(--text-sm);
+}
+.phone-regen-banner button { min-height: var(--touch); font-weight: 600; }
+
+/* Day chips */
+.day-chips {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) 0 0 var(--space-3);
+}
+.day-chips-label {
+  flex-shrink: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.day-chips-track {
+  display: flex;
+  gap: var(--space-1);
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-right: var(--space-3);
+  min-width: 0;
+}
+.day-chips-track::-webkit-scrollbar { display: none; }
+.day-chip {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--touch);
+  padding: 0 var(--space-2) 0 var(--space-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+.day-chip.selected { border-color: var(--text); color: var(--text); font-weight: 600; }
+.day-chip-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-full);
+  background: var(--chip-color);
+  color: var(--text-inverse);
+  font-weight: 700;
+  font-size: var(--text-sm);
+}
+
+/* Peek card */
+.peek-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: var(--space-2) var(--space-3) 0;
+  min-height: 56px;
+  justify-content: center;
+}
+.peek-needs-plan { flex-direction: row; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.peek-eyebrow {
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.peek-next-row { display: flex; align-items: center; gap: var(--space-3); }
+.peek-next-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.peek-title {
+  font-size: var(--text-base);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.peek-text { font-size: var(--text-sm); color: var(--text-muted); }
+.peek-marker {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50% 50% 50% var(--radius-sm);
+  transform: rotate(-45deg);
+  background: var(--peek-color);
+  border: 2px solid var(--bg-surface);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.35);
+  color: var(--text-inverse);
+  font-size: var(--text-xs);
+  font-weight: 700;
+}
+.peek-marker > span { transform: rotate(45deg); }
+.peek-action {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: var(--touch);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-md);
+  font-weight: 600;
+  font-size: var(--text-sm);
+}
+a.peek-navigate {
+  background: var(--accent);
+  color: var(--text-inverse);
+  text-decoration: none;
+}
+
+.phone-daylist-placeholder { min-height: 120px; }
+
+/* ---- ActionSheet ------------------------------------------------------- */
+.action-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgb(0 0 0 / 0.4);
+}
+.action-sheet {
+  width: 100%;
+  max-width: 520px;
+  max-height: calc(100dvh - var(--safe-top) - var(--space-6));
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: var(--space-2) calc(var(--safe-right) + var(--space-2)) calc(var(--safe-bottom) + var(--space-2)) calc(var(--safe-left) + var(--space-2));
+  background: var(--bg-surface);
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  box-shadow: 0 -4px 20px rgb(0 0 0 / 0.2);
+  display: flex;
+  flex-direction: column;
+}
+.action-sheet:focus { outline: none; }
+.action-sheet-title {
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.action-sheet-info {
+  display: flex;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}
+.action-sheet-info strong { color: var(--text); }
+.action-sheet-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: var(--touch);
+  padding: 0 var(--space-3);
+  border: none;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-base);
+  text-align: left;
+  text-decoration: none;
+  box-sizing: border-box;
+}
+.action-sheet-item:last-child { border-bottom: none; }
+.action-sheet-item:disabled { color: var(--text-muted); opacity: 0.55; }
+.action-sheet-item.mode-toggle {
+  margin: var(--space-2) 0;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+.action-sheet-item.mode-toggle .mode-toggle-option { flex: 1; min-height: var(--touch); font-size: var(--text-base); }
+
+/* Full-screen page placeholder (Task 9 replaces). */
+.phone-page {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: var(--bg-app);
+}

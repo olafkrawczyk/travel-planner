@@ -174,6 +174,13 @@ export interface StoreState {
   syncStatus: SyncStatus | null;
   /** Share id of the open trip, or null when it isn't shared. */
   currentShareId: string | null;
+  /** Phone portrait: px of the map's bottom covered by the trip sheet, so
+   *  fitted markers stay visible (UI-only; null = MapView's own padding). */
+  mapBottomInsetPx: number | null;
+  /** Phone landscape: px of the map's left covered by the side panel. */
+  mapLeftInsetPx: number | null;
+  setMapBottomInset(px: number | null): void;
+  setMapLeftInset(px: number | null): void;
 
   init(): Promise<void>;
   createTrip(name: string, city: string, startDate: string, endDate: string): Promise<void>;
@@ -856,6 +863,8 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
     suggestedBases: [],
     syncStatus: null,
     currentShareId: null,
+    mapBottomInsetPx: null,
+    mapLeftInsetPx: null,
 
     async init() {
       try {
@@ -1284,6 +1293,14 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
 
     toggleShowBases() {
       set((s) => ({ showBases: !s.showBases }));
+    },
+
+    setMapBottomInset(px) {
+      set({ mapBottomInsetPx: px });
+    },
+
+    setMapLeftInset(px) {
+      set({ mapLeftInsetPx: px });
     },
 
     focusDay(dayId) {

@@ -5,7 +5,9 @@ import type { Category, Itinerary, Place, Trip } from "@app/domain";
 import { BASE_MARKER_COLOR, dayColor, useStore } from "../store";
 import { hotelNeedsLocation } from "./StaysPanel";
 import { ErrorBoundary, CrashFallbackShell, type CrashFallbackProps } from "./ErrorBoundary";
-import { isHotelPlace, routeCoordKey } from "./mapGeometry";
+import { insetFitPadding, isHotelPlace, routeCoordKey } from "./mapGeometry";
+import { useIsPhone } from "../phone/layout";
+import { createLongPress } from "../phone/longPress";
 
 /**
  * Required attribution (release audit BLOCKER #1). OpenFreeMap's usage
@@ -34,13 +36,37 @@ const OSM_ATTR =
  *  `elRef` is populated with the control's own element so the component can
  *  later measure/reposition it (see the dynamic bottom-offset effect below,
  *  which keeps it clear of the mobile bottom-sheet timeline). */
-function createAttributionControl(elRef: { current: HTMLDivElement | null }): maplibregl.IControl {
+function createAttributionControl(
+  elRef: { current: HTMLDivElement | null },
+  /** Phone: render collapsed behind an "i" toggle button, expanded on tap. */
+  collapsible = false,
+): maplibregl.IControl {
   let container: HTMLDivElement | null = null;
   return {
     onAdd() {
       container = document.createElement("div");
       container.className = "maplibregl-ctrl map-attribution";
-      container.innerHTML = OSM_ATTR;
+      if (collapsible) {
+        const el = container;
+        el.classList.add("map-attribution-collapsible");
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "map-attribution-toggle";
+        toggle.setAttribute("aria-label", "Map attribution");
+        toggle.setAttribute("aria-expanded", "false");
+        toggle.textContent = "i";
+        const text = document.createElement("span");
+        text.className = "map-attribution-text";
+        text.innerHTML = OSM_ATTR;
+        toggle.addEventListener("click", () => {
+          const expanded = toggle.getAttribute("aria-expanded") !== "true";
+          toggle.setAttribute("aria-expanded", String(expanded));
+          el.classList.toggle("expanded", expanded);
+        });
+        el.append(toggle, text);
+      } else {
+        container.innerHTML = OSM_ATTR;
+      }
       elRef.current = container;
       return container;
     },
@@ -284,6 +310,10 @@ const SHEET_LAYOUT_QUERY = "(max-width: 820px), (max-width: 1024px) and (orienta
 
 /** Padding for `fitBounds` calls that frame the active day or trip. */
 function fitBoundsPadding(containerEl: HTMLElement | null): maplibregl.PaddingOptions {
+  // Phone layout: the sheet/side panel publishes how much of the map it covers.
+  const { mapBottomInsetPx, mapLeftInsetPx } = useStore.getState();
+  const inset = insetFitPadding(mapBottomInsetPx, mapLeftInsetPx);
+  if (inset) return inset;
   const isMobile = window.matchMedia(SHEET_LAYOUT_QUERY).matches;
   if (isMobile) {
     const bottom = Math.round((containerEl?.clientHeight ?? 0) * 0.48);
@@ -389,6 +419,16 @@ function MapViewInner() {
   const [activeDayId, setActiveDayId] = useState<string | null>(() => trip?.days[0]?.id ?? null);
   const [routeGeometries, setRouteGeometries] = useState<Record<string, [number, number][]>>({});
   const initialFitDoneRef = useRef(false);
+  /** Latest `activeDayId` for the map's one-time "load" handler, so a day
+   *  focused before the style finished loading is the one framed. */
+  const activeDayIdRef = useRef(activeDayId);
+  activeDayIdRef.current = activeDayId;
+  /** Phone (see `PHONE_QUERY`): tap on empty map does nothing, long-press
+   *  adds a place, no zoom buttons, collapsed attribution. Mirrored in a ref
+   *  for the map event handlers registered once at creation. */
+  const isPhone = useIsPhone();
+  const isPhoneRef = useRef(isPhone);
+  isPhoneRef.current = isPhone;
 
   /** Update the context-menu state and its event-handler mirror. */
   function updateMenu(next: typeof ctxMenu): void {
@@ -411,8 +451,9 @@ function MapViewInner() {
     // control's default (non-`compact: false`) behaviour would on narrow
     // viewports, and it can't merge/duplicate the style's own attribution
     // since it doesn't look at the style at all.
-    map.addControl(createAttributionControl(attributionElRef), "bottom-left");
-    map.addControl(new maplibregl.NavigationControl(), "bottom-right");
+    map.addControl(createAttributionControl(attributionElRef, isPhoneRef.current), "bottom-left");
+    // Phones pinch-zoom; the zoom/compass buttons would only cover the map.
+    if (!isPhoneRef.current) map.addControl(new maplibregl.NavigationControl(), "bottom-right");
     // Suppress the browser's default context menu on the map canvas.
     map.getCanvas().addEventListener("contextmenu", (e) => e.preventDefault());
     map.on("click", (e) => {
@@ -421,10 +462,34 @@ function MapViewInner() {
         updateMenu(null);
         return;
       }
+      // Phone: a stray tap while panning must not open the editor (long-press adds).
+      if (isPhoneRef.current) return;
       openPlaceEditor(null, { lat: +e.lngLat.lat.toFixed(6), lng: +e.lngLat.lng.toFixed(6) });
     });
+    // Phone: touch long-press on the map itself (not a marker or control) adds a place.
+    const longPress = createLongPress<{ lat: number; lng: number }>((coords) => openPlaceEditor(null, coords));
+    map.on("touchstart", (e) => {
+      if (!isPhoneRef.current) return;
+      if (e.originalEvent.touches.length !== 1 || e.originalEvent.target !== map.getCanvas()) {
+        longPress.cancel();
+        return;
+      }
+      longPress.start(
+        { x: e.point.x, y: e.point.y },
+        { lat: +e.lngLat.lat.toFixed(6), lng: +e.lngLat.lng.toFixed(6) },
+      );
+    });
+    map.on("touchmove", (e) => longPress.move({ x: e.point.x, y: e.point.y }));
+    map.on("touchend", (e) => {
+      // Swallow the click the browser synthesises after a fired long-press.
+      if (longPress.end() && e.originalEvent.cancelable) e.originalEvent.preventDefault();
+    });
+    map.on("touchcancel", () => longPress.cancel());
+    map.on("remove", () => longPress.cancel());
     // Right-click opens the "Add place here" context menu at the cursor.
     map.on("contextmenu", (e) => {
+      // Phone: touch long-press (above) owns this gesture.
+      if (isPhoneRef.current) return;
       updateMenu({
         x: e.point.x,
         y: e.point.y,
@@ -474,7 +539,7 @@ function MapViewInner() {
       const currentTrip = useStore.getState().currentTrip;
       const currentItinerary = useStore.getState().itinerary;
       if (currentTrip) {
-        const targetDayId = currentTrip.days[0]?.id ?? null;
+        const targetDayId = activeDayIdRef.current ?? currentTrip.days[0]?.id ?? null;
         const coords = getDayCoordinates(currentTrip, currentItinerary, targetDayId);
         if (coords.length > 0) {
           fitDayBounds(map, coords, containerRef.current, true);
@@ -553,21 +618,30 @@ function MapViewInner() {
     const containerEl = containerRef.current;
     if (!map || !containerEl) return;
     const GAP = 10;
+    /** Desktop/tablet timeline sheet, or the phone trip sheet/side panel. */
+    const SHEET_SELECTOR = ".timeline-pane, .phone-sheet";
     const updateOffset = () => {
       const attributionEl = attributionElRef.current;
       if (!attributionEl) return;
       const mapRect = containerEl.getBoundingClientRect();
-      const sheet = document.querySelector<HTMLElement>(".timeline-pane");
+      const sheet = document.querySelector<HTMLElement>(SHEET_SELECTOR);
       let coverage = 0;
+      let leftCoverage = 0;
       if (sheet) {
         const sheetRect = sheet.getBoundingClientRect();
         const horizontalOverlap =
           Math.min(mapRect.right, sheetRect.right) - Math.max(mapRect.left, sheetRect.left);
-        if (horizontalOverlap > 0) {
+        // Landscape phone: a full-height side panel over the map's left edge
+        // pushes the strip right instead of up.
+        const isSidePanel = sheetRect.top <= mapRect.top && sheetRect.left <= mapRect.left;
+        if (horizontalOverlap > 0 && isSidePanel) {
+          leftCoverage = Math.max(0, sheetRect.right - mapRect.left);
+        } else if (horizontalOverlap > 0) {
           coverage = Math.max(0, mapRect.bottom - sheetRect.top);
         }
       }
       attributionEl.style.marginBottom = `${coverage + GAP}px`;
+      attributionEl.style.marginLeft = leftCoverage > 0 ? `${leftCoverage + GAP}px` : "";
       // Same lift for the zoom/compass stack (bottom-right) so it isn't
       // hidden under the sheet — matters on tablets, where the buttons are
       // used rather than pinch-zoom.
@@ -583,7 +657,7 @@ function MapViewInner() {
     // rendered box size without necessarily firing a window resize —
     // ResizeObserver catches that regardless of what caused it.
     let sheetObserver: ResizeObserver | null = null;
-    const sheetEl = document.querySelector<HTMLElement>(".timeline-pane");
+    const sheetEl = document.querySelector<HTMLElement>(SHEET_SELECTOR);
     if (sheetEl && typeof ResizeObserver !== "undefined") {
       sheetObserver = new ResizeObserver(updateOffset);
       sheetObserver.observe(sheetEl);

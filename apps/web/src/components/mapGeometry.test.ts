@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isHotelPlace, routeCoordKey } from "./mapGeometry";
+import { insetFitPadding, isHotelPlace, routeCoordKey } from "./mapGeometry";
 
 describe("isHotelPlace", () => {
   it("is true only for category hotel", () => {
@@ -20,5 +20,17 @@ describe("routeCoordKey (road-geometry cache key)", () => {
   });
   it("is stable for the same sequence and ignores sub-meter noise", () => {
     expect(routeCoordKey([a, b])).toBe(routeCoordKey([[139.700001, 35.600001], b]));
+  });
+});
+
+describe("insetFitPadding (phone sheet/panel insets)", () => {
+  it("returns null when no inset is set", () => {
+    expect(insetFitPadding(null, null)).toBeNull();
+  });
+  it("pads the bottom by the sheet height", () => {
+    expect(insetFitPadding(200, null)).toEqual({ top: 70, bottom: 216, left: 40, right: 40 });
+  });
+  it("pads the left by the side panel width", () => {
+    expect(insetFitPadding(null, 380)).toEqual({ top: 70, bottom: 40, left: 396, right: 40 });
   });
 });

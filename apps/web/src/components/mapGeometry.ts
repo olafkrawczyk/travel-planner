@@ -16,3 +16,15 @@ export function isHotelPlace(place: Pick<Place, "category">): boolean {
 export function routeCoordKey(coords: readonly (readonly [number, number])[]): string {
   return coords.map(([lng, lat]) => `${lng.toFixed(5)},${lat.toFixed(5)}`).join(";");
 }
+
+/** `fitBounds` padding on phones, where the trip sheet (portrait: bottom
+ *  inset) or side panel (landscape: left inset) covers part of the map.
+ *  Null when neither inset is set — MapView keeps its own padding then. */
+export function insetFitPadding(
+  bottomInsetPx: number | null,
+  leftInsetPx: number | null,
+): { top: number; bottom: number; left: number; right: number } | null {
+  if (bottomInsetPx !== null) return { top: 70, bottom: bottomInsetPx + 16, left: 40, right: 40 };
+  if (leftInsetPx !== null) return { top: 70, bottom: 40, left: leftInsetPx + 16, right: 40 };
+  return null;
+}

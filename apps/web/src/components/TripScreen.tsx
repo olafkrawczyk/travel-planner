@@ -16,6 +16,7 @@ import { PlaceEditor } from "./PlaceEditor";
 import { SyncBadge } from "./SyncBadge";
 import { formatDuration } from "../format";
 import { maxSheetVh, SHEET_MIN_VH } from "../sheetClamp";
+import { generateUsingClusterFirst } from "../generateClusterFirst";
 
 export { formatDuration };
 
@@ -338,8 +339,7 @@ export function TripScreen() {
                   onMouseEnter={(e) => e.currentTarget.style.background = "var(--bg-surface-hover)"}
                   onMouseLeave={(e) => e.currentTarget.style.background = "transparent"}
                   onClick={() => {
-                    mutateTrip(draft => { draft.settings.solverStrategy = "clusterFirst"; }, { type: "full" } as any);
-                    regenerate();
+                    generateUsingClusterFirst({ mutateTrip, regenerate });
                     setShowRegenerateMenu(false);
                   }}
                 >
