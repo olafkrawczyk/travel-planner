@@ -3,6 +3,7 @@ import type { DayPlan, Itinerary, Place, TravelOverride } from "@app/domain";
 import { useStore, dayColor } from "../store";
 import { UnscheduledTray } from "./UnscheduledTray";
 import { formatDuration } from "../format";
+import { isVisited } from "../visited";
 import { isDayCarAvailable } from "../rentals";
 import { upsertTravelOverride } from "../travelOverrides";
 import { CarIcon } from "./StaysPanel";
@@ -201,6 +202,13 @@ const ExternalLinkIcon = () => (
   </Icon>
 );
 
+const VisitedBoxIcon = ({ checked }: { checked: boolean }) => (
+  <Icon>
+    <rect x="4" y="4" width="16" height="16" rx="3" />
+    {checked && <path d="M8 12.5l3 3 5-6" />}
+  </Icon>
+);
+
 const CheckIcon = () => (
   <Icon>
     <path d="M4 12l5 5L20 6" />
@@ -297,6 +305,7 @@ function DaySection(props: {
   const isolateDay = useStore((s) => s.isolateDay);
   const focusDay = useStore((s) => s.focusDay);
   const regenerate = useStore((s) => s.regenerate);
+  const toggleVisited = useStore((s) => s.toggleVisited);
   const solving = useStore((s) => s.solving);
 
   const day = trip.days[dayIndex]!;
@@ -512,7 +521,7 @@ function DaySection(props: {
                     </div>
                   )}
                   <div
-                    className={"track-row track-stop" + (hoveredPlaceId === stop.placeId ? " hovered" : "")}
+                    className={"track-row track-stop" + (hoveredPlaceId === stop.placeId ? " hovered" : "") + (isVisited(trip, stop.placeId) ? " visited" : "")}
                     style={{ height: `${row.stopPx}px` }}
                     draggable
                     onDragStart={(e) => {
@@ -531,6 +540,16 @@ function DaySection(props: {
                       </span>
                     </div>
                     <div className="track-row-body track-stop-body">
+                      <button
+                        type="button"
+                        className="visited-check"
+                        role="checkbox"
+                        aria-checked={isVisited(trip, stop.placeId)}
+                        aria-label={`Mark ${place?.name ?? stop.placeId} visited`}
+                        onClick={() => toggleVisited(stop.placeId)}
+                      >
+                        <VisitedBoxIcon checked={isVisited(trip, stop.placeId)} />
+                      </button>
                       <button
                         className="stop-name"
                         onClick={() => openPlaceEditor(stop.placeId)}

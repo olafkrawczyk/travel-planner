@@ -411,3 +411,9 @@
 .maplibregl-ctrl-attrib:not(.map-attribution) {
   display: none !important;
 }
+
+.map-marker.marker-visited,
+.map-marker.marker-visited.inactive-day {
+  opacity: 0.45;
+  filter: grayscale(1);
+}

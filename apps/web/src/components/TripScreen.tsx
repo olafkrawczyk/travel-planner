@@ -15,6 +15,7 @@ import { StaysPanel } from "./StaysPanel";
 import { PlaceEditor } from "./PlaceEditor";
 import { SyncBadge } from "./SyncBadge";
 import { formatDuration } from "../format";
+import { maxSheetVh, SHEET_MIN_VH } from "../sheetClamp";
 
 export { formatDuration };
 
@@ -36,13 +37,11 @@ function ChevronDownIcon() {
 /** Mobile bottom-sheet height bounds and step, as a percentage of viewport
  *  height (P1 #8). 50 matches the sheet's previous fixed `height: 50vh`, so
  *  a trip screen opened before this change looks identical until dragged. */
-const SHEET_MIN_VH = 20;
-const SHEET_MAX_VH = 85;
 const SHEET_DEFAULT_VH = 50;
 const SHEET_KEY_STEP_VH = 5;
 
-function clampSheetVh(vh: number): number {
-  return Math.min(SHEET_MAX_VH, Math.max(SHEET_MIN_VH, vh));
+function clampSheetVh(vh: number, maxVh: number): number {
+  return Math.min(maxVh, Math.max(SHEET_MIN_VH, vh));
 }
 
 /**
@@ -124,6 +123,28 @@ export function TripScreen() {
   // mobile.css) — inert on desktop, where the split view doesn't use it.
   const [sheetVh, setSheetVh] = useState(SHEET_DEFAULT_VH);
   const sheetDragRef = useRef<{ startY: number; startVh: number } | null>(null);
+  // The sheet's top edge must never rise above the bottom of the day strip,
+  // or the map and the handle become unreachable. Measured, not hard-coded.
+  const tripScreenRef = useRef<HTMLDivElement>(null);
+  const [sheetMaxVh, setSheetMaxVh] = useState(() => maxSheetVh(window.innerHeight, 0));
+
+  useEffect(() => {
+    const strip = tripScreenRef.current?.querySelector(".day-strip");
+    const measure = () => {
+      const bottom = strip ? strip.getBoundingClientRect().bottom : 0;
+      const max = maxSheetVh(window.innerHeight, bottom);
+      setSheetMaxVh(max);
+      setSheetVh((v) => Math.min(v, max));
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    const ro = strip && typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    if (strip) ro?.observe(strip);
+    return () => {
+      window.removeEventListener("resize", measure);
+      ro?.disconnect();
+    };
+  }, [!!trip]);
 
   // Stale-on-editor-close notice (P1 #3) — see `shouldNotifyStaleOnEditorClose`.
   const wasEditingRef = useRef(false);
@@ -157,7 +178,7 @@ export function TripScreen() {
     if (!drag) return;
     // Dragging up (smaller clientY) grows the sheet, so the delta is inverted.
     const deltaVh = ((drag.startY - e.clientY) / window.innerHeight) * 100;
-    setSheetVh(clampSheetVh(drag.startVh + deltaVh));
+    setSheetVh(clampSheetVh(drag.startVh + deltaVh, sheetMaxVh));
   }
   function handleSheetPointerUp(e: ReactPointerEvent<HTMLDivElement>) {
     sheetDragRef.current = null;
@@ -168,21 +189,21 @@ export function TripScreen() {
   function handleSheetKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
     if (e.key === "ArrowUp") {
       e.preventDefault();
-      setSheetVh((v) => clampSheetVh(v + SHEET_KEY_STEP_VH));
+      setSheetVh((v) => clampSheetVh(v + SHEET_KEY_STEP_VH, sheetMaxVh));
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
-      setSheetVh((v) => clampSheetVh(v - SHEET_KEY_STEP_VH));
+      setSheetVh((v) => clampSheetVh(v - SHEET_KEY_STEP_VH, sheetMaxVh));
     } else if (e.key === "Home") {
       e.preventDefault();
       setSheetVh(SHEET_MIN_VH);
     } else if (e.key === "End") {
       e.preventDefault();
-      setSheetVh(SHEET_MAX_VH);
+      setSheetVh(sheetMaxVh);
     }
   }
 
   return (
-    <div className="trip-screen">
+    <div className="trip-screen" ref={tripScreenRef}>
       <header className="trip-header">
         <button className="btn-ghost trip-back" onClick={closeTrip} title="Back to trips">
           ← <span className="trip-back-label">Trips</span>
@@ -345,7 +366,7 @@ export function TripScreen() {
             aria-label="Resize itinerary panel"
             aria-valuenow={Math.round(sheetVh)}
             aria-valuemin={SHEET_MIN_VH}
-            aria-valuemax={SHEET_MAX_VH}
+            aria-valuemax={sheetMaxVh}
             tabIndex={0}
             onPointerDown={handleSheetPointerDown}
             onPointerMove={handleSheetPointerMove}

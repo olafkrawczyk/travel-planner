@@ -726,7 +726,8 @@ function MapViewInner() {
         (isHotel ? " base" : "") +
         (!isHotel && dayIndex < 0 ? " unscheduled" : "") +
         (!isActiveDay && dayIndex >= 0 ? " inactive-day" : "") +
-        (needsLocation ? " needs-location" : "");
+        (needsLocation ? " needs-location" : "") +
+        (!isHotel && trip.visitedPlaceIds.includes(place.id) ? " marker-visited" : "");
 
       if (color) el.style.background = color;
       if (!isHotel && dayIndex >= 0 && color) {

@@ -453,3 +453,22 @@
   align-items: center;
   gap: 3px;
 }
+
+/* Visited check-off (stop rows). */
+.visited-check {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: none;
+  padding: 0;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.visited-check[aria-checked="true"] { color: var(--text); }
+.track-stop.visited .stop-name {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+.track-stop.visited .track-marker { opacity: 0.45; }
