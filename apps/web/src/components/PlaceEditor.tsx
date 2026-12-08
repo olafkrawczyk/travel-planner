@@ -7,6 +7,7 @@ import {
   OpeningHoursEditor,
   buildOpeningHoursFields,
   deriveOpeningHoursLocalState,
+  type OpeningHoursFields,
   type OpeningHoursLocalState,
 } from "./OpeningHoursEditor";
 import { OpeningHoursOsmReview } from "./OpeningHoursOsmReview";
@@ -81,6 +82,28 @@ export function parseDwellDraft(draft: string, fallback: number): number {
   const n = t === "" ? NaN : Number(t);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(0, Math.min(1440, Math.round(n)));
+}
+
+/**
+ * Opening-hours fields to persist on Save. `edited` is the editor's local
+ * opening-hours state, or null if the user never touched it — in which case
+ * the place's *current* (store) fields are kept verbatim. That matters
+ * because `addPlace` prefills hours from OSM in the background: an editor
+ * opened right after a search add snapshots "unknown", and saving that
+ * snapshot would wipe the hours that landed meanwhile.
+ */
+export function openingHoursOnSave(
+  edited: OpeningHoursLocalState | null,
+  current: Place | undefined,
+): OpeningHoursFields {
+  if (edited) return buildOpeningHoursFields(edited);
+  if (!current) return {};
+  const fields: OpeningHoursFields = {};
+  if (current.openingHoursWeekly !== undefined) fields.openingHoursWeekly = current.openingHoursWeekly;
+  if (current.openingHoursClosedDates !== undefined) fields.openingHoursClosedDates = current.openingHoursClosedDates;
+  if (current.openingHours !== undefined) fields.openingHours = current.openingHours;
+  if (current.openingHoursAlwaysOpen !== undefined) fields.openingHoursAlwaysOpen = current.openingHoursAlwaysOpen;
+  return fields;
 }
 
 /** Place editor: create (from map click) or edit (task 7.4). A modal on
@@ -169,9 +192,11 @@ function PlaceEditorInner(props: {
   const [priority, setPriority] = useState<1 | 2 | 3>(place?.priority ?? 2);
   const [appointmentDay, setAppointmentDay] = useState(place?.appointment?.dayId ?? "");
   const [appointmentTime, setAppointmentTime] = useState(place?.appointment?.start ?? "14:00");
-  const [ohState, setOhState] = useState<OpeningHoursLocalState>(() =>
-    deriveOpeningHoursLocalState(place),
-  );
+  // null until the user edits opening hours: until then the editor shows
+  // (and Save keeps) the place's live fields, so a background OSM prefill
+  // landing while the editor is open is displayed and not overwritten.
+  const [ohEdit, setOhState] = useState<OpeningHoursLocalState | null>(null);
+  const ohState = ohEdit ?? deriveOpeningHoursLocalState(place);
   const [region, setRegion] = useState(place?.region ?? "");
   // Whether the region control is in "type a brand-new name" mode (picked
   // "＋ New region…") rather than picking an existing one. See the Region
@@ -211,7 +236,7 @@ function PlaceEditorInner(props: {
           appointmentDay && appointmentTime
             ? { dayId: appointmentDay, start: appointmentStart(appointmentTime) }
             : undefined,
-        ...buildOpeningHoursFields(ohState),
+        ...openingHoursOnSave(ohEdit, place),
         region: region || undefined,
         notes: notes || undefined,
         osmId: place?.osmId,

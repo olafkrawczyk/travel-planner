@@ -58,7 +58,3 @@ h1, h2, h3 { letter-spacing: -0.011em; font-weight: 600; }
   }
 }
 
-/* iOS Safari zooms focused inputs below 16px */
-@media (pointer: coarse), (max-width: 600px) {
-  input, select, textarea { font-size: max(16px, 1em); }
-}

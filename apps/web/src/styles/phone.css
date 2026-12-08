@@ -554,8 +554,6 @@ a.peek-navigate {
   background: var(--bg-app);
 }
 .phone-page-bar {
-  position: sticky;
-  top: 0;
   display: grid;
   grid-template-columns: minmax(var(--touch), 1fr) auto minmax(var(--touch), 1fr);
   align-items: center;
@@ -701,11 +699,3 @@ a.peek-navigate {
 .phone-page .stay-remove-btn,
 .phone-page .stay-remove-placeholder { width: var(--touch); }
 .phone-page .rental-add-row input { min-height: var(--touch); }
-
-/* iOS zooms focused inputs below 16px. base.css's touch/narrow rule loses to
- * later component rules (components.css's `input, select, textarea`,
- * `.search-box input`, `.stay-field select`, … all set 13px), so phones —
- * same query as PHONE_QUERY in phone/layout.ts — force it here. */
-@media (max-width: 600px), (pointer: coarse) and (max-height: 500px) {
-  input, select, textarea { font-size: max(16px, 1em) !important; }
-}

@@ -5,6 +5,7 @@ import {
   clearDanglingDayLocations,
   collectRegionOptions,
   isAutoRegionName,
+  openingHoursOnSave,
   parseCoordDraft,
   parseDwellDraft,
 } from "./PlaceEditor";
@@ -478,5 +479,53 @@ describe("parseDwellDraft", () => {
     expect(parseDwellDraft("", 90)).toBe(90);
     expect(parseDwellDraft("  ", 90)).toBe(90);
     expect(parseDwellDraft("x", 90)).toBe(90);
+  });
+});
+
+describe("openingHoursOnSave", () => {
+  const PREFILLED: Record<string, TimeWindow[]> = { "2026-12-10": [{ start: "09:00", end: "17:00" }] };
+
+  it("keeps hours an OSM prefill wrote after the editor opened, when the user never touched them", () => {
+    // Search add → editor opens immediately (place has no hours yet) →
+    // addPlace's background prefill lands → user saves without touching hours.
+    const atOpen = makePlace({ osmId: "node/1" });
+    const editorState = deriveOpeningHoursLocalState(atOpen);
+    expect(editorState.mode).toBe("unknown");
+    const afterPrefill = makePlace({ osmId: "node/1", openingHours: PREFILLED });
+    expect(openingHoursOnSave(null, afterPrefill)).toEqual({ openingHours: PREFILLED });
+  });
+
+  it("keeps every current opening-hours field verbatim when untouched", () => {
+    const current = makePlace({
+      openingHoursWeekly: OPEN_WEEKDAYS_CLOSED_WEEKENDS,
+      openingHoursClosedDates: ["2026-12-25"],
+      openingHours: PREFILLED,
+    });
+    expect(openingHoursOnSave(null, current)).toEqual({
+      openingHoursWeekly: OPEN_WEEKDAYS_CLOSED_WEEKENDS,
+      openingHoursClosedDates: ["2026-12-25"],
+      openingHours: PREFILLED,
+    });
+  });
+
+  it("returns no fields for a brand-new place the user never touched", () => {
+    expect(openingHoursOnSave(null, undefined)).toEqual({});
+  });
+
+  it("lets an explicit user edit win over hours that arrived meanwhile", () => {
+    const afterPrefill = makePlace({ openingHours: PREFILLED });
+    const userChoice: OpeningHoursLocalState = {
+      mode: "always_open",
+      weekly: undefined,
+      closedDates: [],
+      openingHours: {},
+    };
+    expect(openingHoursOnSave(userChoice, afterPrefill)).toEqual({ openingHoursAlwaysOpen: true });
+  });
+
+  it("lets a user who explicitly reset hours to unknown clear them", () => {
+    const afterPrefill = makePlace({ openingHours: PREFILLED });
+    const userChoice: OpeningHoursLocalState = { mode: "unknown", weekly: undefined, closedDates: [], openingHours: {} };
+    expect(openingHoursOnSave(userChoice, afterPrefill)).toEqual({});
   });
 });

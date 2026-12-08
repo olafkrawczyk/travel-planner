@@ -26,6 +26,13 @@ input, select, textarea {
 
 label { display: flex; flex-direction: column; gap: var(--space-1); font-size: var(--text-sm); }
 
+/* iOS Safari zooms focused inputs below 16px: force ≥16px on touch and
+ * narrow viewports. !important so it also beats the later, more specific
+ * 13px component rules (`.search-box input`, `.stay-field select`, …). */
+@media (pointer: coarse), (max-width: 600px) {
+  input, select, textarea { font-size: max(16px, 1em) !important; }
+}
+
 .card {
   background: var(--bg-surface);
   border: 1px solid var(--border);

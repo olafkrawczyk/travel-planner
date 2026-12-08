@@ -150,3 +150,12 @@
   flex-direction: column;
   gap: var(--space-1);
 }
+
+/* Touch/narrow viewports force inputs to ≥16px (components.css), which makes
+ * two time inputs + remove button too wide beside the weekday label: give the
+ * window list its own full-width line and let the time inputs share it. */
+@media (pointer: coarse), (max-width: 600px) {
+  .oh-windows { flex-basis: 100%; min-width: 0; }
+  .oh-window-row input[type="time"] { flex: 1 1 0; min-width: 0; }
+  .oh-window-row button { flex-shrink: 0; }
+}
