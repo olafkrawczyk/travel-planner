@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
 
 export const PHONE_QUERY = "(max-width: 600px), (pointer: coarse) and (max-height: 500px)";
-const LANDSCAPE_PHONE_QUERY = `(${PHONE_QUERY}) and (orientation: landscape)`;
+/** Orientation is distributed into each comma-separated branch (a media query list cannot be parenthesized). */
+export const LANDSCAPE_PHONE_QUERY = PHONE_QUERY.split(", ")
+  .map((branch) => `${branch} and (orientation: landscape)`)
+  .join(", ");
 
 function useMedia(query: string): boolean {
   const supported = typeof window !== "undefined" && typeof window.matchMedia === "function";
