@@ -68,3 +68,34 @@ export function normalizePlace(place: Place): Place {
   } = place;
   return { ...rest, dwellMin: 0, priority: 3 };
 }
+
+/**
+ * A deleted place must not leave dangling `startLocation`/`endLocation`
+ * references — unlike `baseStartId`/`baseEndId` (blocked outright by
+ * `baseUsage`), these are per-day overrides of the base and safely fall back
+ * to `"base"` when their target disappears (intercity transfer days feature).
+ * Mutates `days` in place; returns nothing.
+ */
+export function clearDanglingDayLocations(days: Trip["days"], deletedPlaceId: string): void {
+  for (const day of days) {
+    if (day.startLocation === deletedPlaceId) day.startLocation = "base";
+    if (day.endLocation === deletedPlaceId) day.endLocation = "base";
+  }
+}
+
+/** Remove a place and every reference to it (days' pinnedOrder, fixed
+ *  start/end locations, travel overrides, visited marks). Callers must check
+ *  `baseUsage` first. Mutates the draft. */
+export function removePlaceFromTrip(draft: Trip, placeId: string): void {
+  draft.places = draft.places.filter((x) => x.id !== placeId);
+  // No early return — every day's pinnedOrder must be cleaned up.
+  for (const day of draft.days) {
+    day.pinnedOrder = day.pinnedOrder?.filter((x) => x !== placeId);
+  }
+  clearDanglingDayLocations(draft.days, placeId);
+  draft.travelOverrides = (draft.travelOverrides || []).filter(
+    (o) => o.fromId !== placeId && o.toId !== placeId,
+  );
+  draft.visitedPlaceIds = draft.visitedPlaceIds.filter((x) => x !== placeId);
+  // forceDayId/appointment live on the place itself, so they went with it.
+}

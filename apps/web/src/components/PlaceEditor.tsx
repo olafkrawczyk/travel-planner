@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { Category, Place, Trip } from "@app/domain";
 import { newPlaceId } from "@app/domain";
 import { appointmentStart, useStore } from "../store";
-import { baseUsage, normalizePlace } from "../places";
+import { baseUsage, clearDanglingDayLocations, normalizePlace, removePlaceFromTrip } from "../places";
 import {
   OpeningHoursEditor,
   buildOpeningHoursFields,
@@ -57,19 +57,7 @@ export function isAutoRegionName(region: string): boolean {
   return /^District \d+$/.test(region);
 }
 
-/**
- * A deleted place must not leave dangling `startLocation`/`endLocation`
- * references — unlike `baseStartId`/`baseEndId` (blocked outright by
- * `baseUsage`, see places.ts), these are per-day overrides of the base and
- * safely fall back to `"base"` when their target disappears (intercity
- * transfer days feature). Mutates `days` in place; returns nothing.
- */
-export function clearDanglingDayLocations(days: Trip["days"], deletedPlaceId: string): void {
-  for (const day of days) {
-    if (day.startLocation === deletedPlaceId) day.startLocation = "base";
-    if (day.endLocation === deletedPlaceId) day.endLocation = "base";
-  }
-}
+export { clearDanglingDayLocations };
 
 /**
  * Parse a lat/lng text draft on Save. Lat/lng inputs keep the raw string
@@ -149,21 +137,7 @@ export function PlaceEditor() {
                 );
                 return;
               }
-              mutateTrip((draft) => {
-                draft.places = draft.places.filter((x) => x.id !== id);
-                // No early return here — every remaining day's pinnedOrder
-                // (and any travelOverrides mentioning this id) must be
-                // cleaned up, not just the days processed before a match.
-                for (const day of draft.days) {
-                  day.pinnedOrder = day.pinnedOrder?.filter((x) => x !== id);
-                }
-                clearDanglingDayLocations(draft.days, id);
-                draft.travelOverrides = (draft.travelOverrides || []).filter(
-                  (o) => o.fromId !== id && o.toId !== id,
-                );
-                // forceDayId/appointment live on the place itself, so they
-                // were already removed along with it above.
-              });
+              mutateTrip((draft) => removePlaceFromTrip(draft, id));
               openPlaceEditor(null);
             }
           : undefined

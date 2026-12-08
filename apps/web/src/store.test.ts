@@ -1480,3 +1480,46 @@ describe("bug #3 follow-up: createTrip doesn't re-queue the previous toast", () 
     }
   });
 });
+
+describe("toggleVisited", () => {
+  function setup() {
+    const trip = multiHotelSampleTrip(tokyoHakoneSample, "2026-04-01");
+    useStore.setState({
+      currentTrip: trip,
+      trips: [trip],
+      itinerary: null,
+      past: [],
+      future: [],
+      dirty: false,
+      pendingChanges: 0,
+      solving: false,
+    });
+    vi.mocked(solverClient.solve).mockClear();
+    vi.mocked(solverClient.resolve).mockClear();
+    return trip.places[0]!.id;
+  }
+
+  it("adds then removes the id, pushes undo, never dirties or solves", () => {
+    const id = setup();
+    useStore.getState().toggleVisited(id);
+    expect(useStore.getState().currentTrip!.visitedPlaceIds).toEqual([id]);
+    expect(useStore.getState().past).toHaveLength(1);
+    useStore.getState().toggleVisited(id);
+    expect(useStore.getState().currentTrip!.visitedPlaceIds).toEqual([]);
+    expect(useStore.getState().past).toHaveLength(2);
+    expect(useStore.getState().dirty).toBe(false);
+    expect(solverClient.solve).not.toHaveBeenCalled();
+    expect(solverClient.resolve).not.toHaveBeenCalled();
+  });
+
+  it("undo/redo restore visited state without dirtying", () => {
+    const id = setup();
+    useStore.getState().toggleVisited(id);
+    useStore.getState().undo();
+    expect(useStore.getState().currentTrip!.visitedPlaceIds).toEqual([]);
+    expect(useStore.getState().dirty).toBe(false);
+    useStore.getState().redo();
+    expect(useStore.getState().currentTrip!.visitedPlaceIds).toEqual([id]);
+    expect(useStore.getState().dirty).toBe(false);
+  });
+});

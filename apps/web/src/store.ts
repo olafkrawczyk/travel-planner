@@ -29,6 +29,7 @@ import {
 } from "./tripFactory";
 import { staysFor, validateStays, withHotel, type Stay } from "./stays";
 import { validateRental } from "./rentals";
+import { onlyVisitedChanged } from "./visited";
 import { shareTrip, shareUrl } from "./share";
 import { ApiError, NetworkError, createShareApi } from "./sync/api";
 import { SYNC_NOTICES, TripSync, type SyncStatus } from "./sync/tripSync";
@@ -193,6 +194,8 @@ export interface StoreState {
    *  solve immediately, same as always; every other edit only marks the trip
    *  `dirty` — the user regenerates explicitly via `regenerate()`. */
   mutateTrip(recipe: (draft: Trip) => void, edit?: Partial<Edit> & { type: Edit["type"] }): void;
+  /** Mark/unmark a place visited — undoable, persisted, but never dirties the itinerary. */
+  toggleVisited(placeId: string): void;
   undo(): void;
   redo(): void;
   /** Run a full solve for the current trip and clear the dirty state.
@@ -1147,10 +1150,38 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
       }
     },
 
+    toggleVisited(placeId) {
+      const { currentTrip } = get();
+      if (!currentTrip) return;
+      const next = produce(currentTrip, (draft) => {
+        const i = draft.visitedPlaceIds.indexOf(placeId);
+        if (i >= 0) draft.visitedPlaceIds.splice(i, 1);
+        else draft.visitedPlaceIds.push(placeId);
+        draft.updatedAt = new Date().toISOString();
+      });
+      set((s) => ({
+        past: [...s.past.slice(-49), currentTrip],
+        future: [],
+        currentTrip: next,
+        trips: s.trips.map((t) => (t.id === next.id ? next : t)),
+      }));
+      void persist(next);
+    },
+
     undo() {
       const { past, currentTrip } = get();
       if (past.length === 0 || !currentTrip) return;
       const previous = past[past.length - 1]!;
+      if (onlyVisitedChanged(currentTrip, previous)) {
+        set((s) => ({
+          past: s.past.slice(0, -1),
+          future: [...s.future, currentTrip],
+          currentTrip: previous,
+          trips: s.trips.map((t) => (t.id === previous.id ? previous : t)),
+        }));
+        void persist(previous);
+        return;
+      }
       invalidateSolves(); // invalidate any in-flight solve for the state we're leaving
       set((s) => ({
         flags: { ...s.flags, ...flagsFromSettings(previous) },
@@ -1172,6 +1203,16 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
       const { future, currentTrip } = get();
       if (future.length === 0 || !currentTrip) return;
       const next = future[future.length - 1]!;
+      if (onlyVisitedChanged(currentTrip, next)) {
+        set((s) => ({
+          future: s.future.slice(0, -1),
+          past: [...s.past, currentTrip],
+          currentTrip: next,
+          trips: s.trips.map((t) => (t.id === next.id ? next : t)),
+        }));
+        void persist(next);
+        return;
+      }
       invalidateSolves(); // invalidate any in-flight solve for the state we're leaving
       set((s) => ({
         flags: { ...s.flags, ...flagsFromSettings(next) },

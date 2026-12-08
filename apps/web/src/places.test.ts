@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { PlaceSchema, type Place, type Trip } from "@app/domain";
-import { baseUsage, normalizePlace } from "./places";
+import { baseUsage, normalizePlace, removePlaceFromTrip } from "./places";
 
 function place(id: string, overrides: Partial<Place> = {}): Place {
   return { id, name: id, lat: 0, lng: 0, category: "hotel", dwellMin: 0, priority: 3, ...overrides };
@@ -131,5 +131,18 @@ describe("normalizePlace", () => {
   it("normalized output still parses against PlaceSchema", () => {
     const result = normalizePlace(hotel);
     expect(() => PlaceSchema.parse(result)).not.toThrow();
+  });
+});
+
+describe("removePlaceFromTrip", () => {
+  it("removes the place from visitedPlaceIds and pinnedOrder", () => {
+    const trip = makeTrip(2, ["hotel-a"]);
+    trip.places.push(place("museum-1", { category: "museum" }));
+    trip.visitedPlaceIds = ["museum-1", "other"];
+    trip.days[0]!.pinnedOrder = ["museum-1", "other"];
+    removePlaceFromTrip(trip, "museum-1");
+    expect(trip.visitedPlaceIds).toEqual(["other"]);
+    expect(trip.days[0]!.pinnedOrder).toEqual(["other"]);
+    expect(trip.places.some((p) => p.id === "museum-1")).toBe(false);
   });
 });
