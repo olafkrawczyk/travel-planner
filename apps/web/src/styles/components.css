@@ -457,6 +457,14 @@ button.toast-dismiss:hover:not(:disabled) {
   font-size: var(--text-sm);
 }
 
+/* Phone width: full-width new-trip form, From/To sharing the row equally. */
+@media (max-width: 600px) {
+  .trip-form .row { flex-wrap: nowrap; }
+  .trip-form .row > label { flex: 1 1 0; min-width: 0; }
+  .trip-form input,
+  .trip-form .btn-primary { min-height: var(--touch); }
+}
+
 @media (max-width: 480px) {
   .trip-home {
     padding: var(--space-6) var(--space-4);

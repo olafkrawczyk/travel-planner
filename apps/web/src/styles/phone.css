@@ -544,10 +544,168 @@ a.peek-navigate {
 }
 .action-sheet-item.mode-toggle .mode-toggle-option { flex: 1; min-height: var(--touch); font-size: var(--text-base); }
 
-/* Full-screen page placeholder (Task 9 replaces). */
+/* ---- Full-screen phone pages (PhonePage) -------------------------------- */
 .phone-page {
   position: fixed;
   inset: 0;
   z-index: 40;
+  display: flex;
+  flex-direction: column;
   background: var(--bg-app);
+}
+.phone-page-bar {
+  position: sticky;
+  top: 0;
+  display: grid;
+  grid-template-columns: minmax(var(--touch), 1fr) auto minmax(var(--touch), 1fr);
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+  padding: var(--safe-top) calc(var(--safe-right) + var(--space-1)) 0 calc(var(--safe-left) + var(--space-1));
+  min-height: calc(var(--touch) + var(--safe-top) + var(--space-1));
+  box-sizing: border-box;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-strong);
+}
+.phone-page-title {
+  margin: 0;
+  min-width: 0;
+  font-size: var(--text-lg);
+  font-weight: 600;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.phone-page-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: var(--touch);
+  min-width: var(--touch);
+  padding: 0 var(--space-2);
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: var(--text-base);
+}
+.phone-page-btn:hover:not(:disabled) { background: transparent; border-color: transparent; }
+.phone-page-back { justify-self: start; }
+.phone-page-action { justify-self: end; font-weight: 600; }
+.phone-page-body {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: var(--space-4) calc(var(--safe-right) + var(--space-4)) calc(var(--safe-bottom) + var(--space-6)) calc(var(--safe-left) + var(--space-4));
+}
+
+/* Edit place page */
+.place-page-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.place-page-form .row > label { flex: 1 1 8rem; }
+.place-page-form .row > label:has(> input[type="checkbox"]) {
+  flex: 0 0 auto;
+  flex-direction: row;
+  align-items: center;
+  min-height: var(--touch);
+}
+.place-page-form input[type="checkbox"] { width: 20px; height: 20px; }
+.place-page-advanced {
+  border-top: 1px solid var(--border);
+  padding-top: var(--space-2);
+}
+.place-page-advanced > summary {
+  min-height: var(--touch);
+  display: flex;
+  align-items: center;
+  font-weight: 600;
+  cursor: pointer;
+}
+.place-page-advanced > * + * { margin-top: var(--space-3); }
+.place-page-delete {
+  width: 100%;
+  min-height: var(--touch);
+  margin-top: var(--space-4);
+  border-color: var(--danger);
+  font-size: var(--text-base);
+}
+
+/* Add place page: the search box sits in the page flow, not over a map. */
+.phone-page .search-box {
+  position: static;
+  width: 100%;
+  max-width: none;
+}
+.phone-page .search-box input { min-height: var(--touch); box-shadow: none; }
+.phone-page .search-clear-btn { width: var(--touch); height: var(--touch); right: 0; }
+.phone-page .search-dropdown {
+  position: static;
+  max-height: none;
+  margin-top: var(--space-2);
+  box-shadow: none;
+}
+.phone-page .search-result-item { min-height: var(--touch); }
+
+/* Day settings page: one field per line. */
+.phone-page .day-settings {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-3);
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+.phone-page .day-override-form {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+}
+.phone-page .day-override-form label { flex-direction: column; align-items: stretch; }
+.phone-page .day-override-form .override-symmetric-label {
+  flex-direction: row;
+  align-items: center;
+  min-height: var(--touch);
+}
+.phone-page .day-override-form input[type="checkbox"] { width: 20px; height: 20px; }
+.phone-page .day-override-form button { min-height: var(--touch); }
+
+/* Stays & rentals page: always expanded, single column. The page title
+ * replaces the panel's collapsible header. */
+.phone-page .stays-panel { border: none; padding: 0; background: transparent; }
+.phone-page .stays-header { display: none; }
+.phone-page .stay-row {
+  grid-template-columns: 1.25rem minmax(0, 1.5fr) minmax(0, 1fr) var(--touch);
+  grid-template-areas:
+    "icon hotel hotel hotel"
+    ".    checkin nights remove";
+  align-items: end;
+}
+.phone-page .stay-hotel-icon { grid-area: icon; align-self: end; }
+.phone-page .stay-hotel-field { grid-area: hotel; }
+.phone-page .stay-checkin-field { grid-area: checkin; }
+.phone-page .stay-nights-field { grid-area: nights; }
+.phone-page .stay-remove-btn,
+.phone-page .stay-remove-placeholder { grid-area: remove; align-self: end; min-height: var(--touch); }
+.phone-page .stays-actions,
+.phone-page .rental-add-row { flex-direction: column; align-items: stretch; }
+.phone-page .stays-panel button { min-height: var(--touch); }
+.phone-page .stay-field select,
+.phone-page .stay-field input[type="number"],
+.phone-page .stay-fixed { height: var(--touch); }
+.phone-page .stay-hotel-icon { height: var(--touch); }
+.phone-page .stay-remove-btn,
+.phone-page .stay-remove-placeholder { width: var(--touch); }
+.phone-page .rental-add-row input { min-height: var(--touch); }
+
+/* iOS zooms focused inputs below 16px. base.css's touch/narrow rule loses to
+ * later component rules (components.css's `input, select, textarea`,
+ * `.search-box input`, `.stay-field select`, … all set 13px), so phones —
+ * same query as PHONE_QUERY in phone/layout.ts — force it here. */
+@media (max-width: 600px), (pointer: coarse) and (max-height: 500px) {
+  input, select, textarea { font-size: max(16px, 1em) !important; }
 }

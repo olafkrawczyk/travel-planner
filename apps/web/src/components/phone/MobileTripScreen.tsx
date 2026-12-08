@@ -10,6 +10,9 @@ import {
 import { useStore } from "../../store";
 import { MapView } from "../MapView";
 import { PlaceEditor } from "../PlaceEditor";
+import { SearchBox } from "../SearchBox";
+import { StaysPanel } from "../StaysPanel";
+import { DaySettings } from "../Timeline";
 import { SyncBadge } from "../SyncBadge";
 import { formatDuration } from "../../format";
 import { downloadJson } from "../../share";
@@ -21,9 +24,10 @@ import { ActionSheet } from "./ActionSheet";
 import { DayChips } from "./DayChips";
 import { PeekCard } from "./PeekCard";
 import { PhoneDayList } from "./PhoneDayList";
+import { PhonePage } from "./PhonePage";
 
-/** Full-screen editing pages opened from the sheet/menu (Task 9 fills them in). */
-type PhonePage = null | "addPlace" | "stays" | { daySettings: number };
+/** Full-screen editing page opened from the FAB, the trip menu or a day menu. */
+type OpenPage = null | "addPlace" | "stays" | { daySettings: number };
 
 const SNAP_ORDER: Snap[] = ["peek", "half", "full"];
 /** Movement below this is a tap on the handle (cycles snaps), not a drag. */
@@ -101,7 +105,7 @@ export function MobileTripScreen() {
   );
   const [snap, setSnap] = useState<Snap>("peek");
   const [menuOpen, setMenuOpen] = useState(false);
-  const [page, setPage] = useState<PhonePage>(null);
+  const [page, setPage] = useState<OpenPage>(null);
 
   // Layout measurements driving the snap heights.
   const rootRef = useRef<HTMLDivElement>(null);
@@ -195,6 +199,7 @@ export function MobileTripScreen() {
   }, [isLandscape, selectedDayId, focusDay]);
 
   const closeMenu = useCallback(() => setMenuOpen(false), []);
+  const closePage = useCallback(() => setPage(null), []);
 
   if (!trip) return null;
   const dayIndex = Math.min(selectedDayIndex, Math.max(0, trip.days.length - 1));
@@ -452,19 +457,27 @@ export function MobileTripScreen() {
         }}
       />
 
-      {page !== null && (
-        // Placeholder until Task 9's full-screen pages (Add place, Stays &
-        // rentals, Day settings) replace it.
-        <div className="phone-page" role="dialog" aria-modal="true" aria-label="Coming soon">
-          <header className="phone-topbar">
-            <button type="button" className="phone-icon-btn" onClick={() => setPage(null)} aria-label="Back">
-              <BackIcon />
-            </button>
-            <h1 className="phone-trip-name">
-              {page === "addPlace" ? "Add place" : page === "stays" ? "Stays & rentals" : "Day settings"}
-            </h1>
-          </header>
-        </div>
+      {page === "addPlace" && (
+        <PhonePage title="Add place" onBack={closePage}>
+          <SearchBox
+            autoFocus
+            onAdded={(id) => {
+              setPage(null);
+              openPlaceEditor(id);
+            }}
+          />
+        </PhonePage>
+      )}
+      {page === "stays" && (
+        <PhonePage title="Stays & rentals" onBack={closePage}>
+          <StaysPanel />
+        </PhonePage>
+      )}
+      {page !== null && typeof page === "object" && trip.days[page.daySettings] && (
+        <PhonePage title={`Day ${page.daySettings + 1} settings`} onBack={closePage}>
+          {/* DaySettings already includes DayLocationFields (wake-up/sleep locations). */}
+          <DaySettings dayIndex={page.daySettings} />
+        </PhonePage>
       )}
 
       <PlaceEditor />

@@ -43,8 +43,10 @@ function SearchIcon() {
  * Debounced, cached geocoding search that adds places (task 7.3).
  * The query itself is debounced here so typing produces a single trailing
  * request per pause; the client-side debounce stays as a second layer.
+ * `onAdded` fires with the new place's id after a result is added (the phone
+ * Add place page uses it to move on to editing the place).
  */
-export function SearchBox() {
+export function SearchBox({ autoFocus, onAdded }: { autoFocus?: boolean; onAdded?(placeId: string): void } = {}) {
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
   const [results, setResults] = useState<GeoResult[]>([]);
@@ -98,8 +100,9 @@ export function SearchBox() {
   );
 
   function add(result: GeoResult) {
+    const id = newPlaceId();
     addPlace({
-      id: newPlaceId(),
+      id,
       name: result.name,
       lat: +result.lat.toFixed(6),
       lng: +result.lng.toFixed(6),
@@ -117,6 +120,7 @@ export function SearchBox() {
     setResults([]);
     setError(null);
     setBusy(false);
+    onAdded?.(id);
   }
 
   function clearSearch() {
@@ -149,6 +153,7 @@ export function SearchBox() {
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={handleKeyDown}
           placeholder="Search a place to add…"
+          autoFocus={autoFocus}
           aria-label="Geocoding search"
         />
         {query && (

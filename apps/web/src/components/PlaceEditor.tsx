@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState, type FormEvent } from "react";
 import type { Category, Place, Trip } from "@app/domain";
 import { newPlaceId } from "@app/domain";
 import { appointmentStart, useStore } from "../store";
@@ -10,6 +10,8 @@ import {
   type OpeningHoursLocalState,
 } from "./OpeningHoursEditor";
 import { OpeningHoursOsmReview } from "./OpeningHoursOsmReview";
+import { PhonePage } from "./phone/PhonePage";
+import { useIsPhone } from "../phone/layout";
 
 const CATEGORIES: Category[] = [
   "museum",
@@ -81,7 +83,8 @@ export function parseDwellDraft(draft: string, fallback: number): number {
   return Math.max(0, Math.min(1440, Math.round(n)));
 }
 
-/** Place editor modal: create (from map click) or edit (task 7.4). */
+/** Place editor: create (from map click) or edit (task 7.4). A modal on
+ *  desktop/iPad, a full-screen page on phones. */
 export function PlaceEditor() {
   const trip = useStore((s) => s.currentTrip);
   const editingPlaceId = useStore((s) => s.editingPlaceId);
@@ -89,6 +92,7 @@ export function PlaceEditor() {
   const openPlaceEditor = useStore((s) => s.openPlaceEditor);
   const mutateTrip = useStore((s) => s.mutateTrip);
   const setToast = useStore((s) => s.setToast);
+  const isPhone = useIsPhone();
 
   const existing = trip?.places.find((p) => p.id === editingPlaceId);
   const isNew = !existing && editingPlaceId === "new" && pendingCoords !== null;
@@ -102,6 +106,7 @@ export function PlaceEditor() {
   return (
     <PlaceEditorInner
       key={existing?.id ?? "new"}
+      variant={isPhone ? "page" : "modal"}
       place={existing}
       coords={existing ? { lat: existing.lat, lng: existing.lng } : pendingCoords!}
       days={trip.days}
@@ -147,6 +152,7 @@ export function PlaceEditor() {
 }
 
 function PlaceEditorInner(props: {
+  variant: "modal" | "page";
   place?: Place;
   coords: { lat: number; lng: number };
   days: { id: string; date: string }[];
@@ -156,7 +162,7 @@ function PlaceEditorInner(props: {
   onSave(place: Place): void;
   onDelete?(): void;
 }) {
-  const { place, coords, days, timezone, existingRegions, onClose, onSave, onDelete } = props;
+  const { variant, place, coords, days, timezone, existingRegions, onClose, onSave, onDelete } = props;
   const [name, setName] = useState(place?.name ?? "");
   const [category, setCategory] = useState<Category>(place?.category ?? "other");
   const [dwell, setDwell] = useState(String(place?.dwellMin ?? 60));
@@ -184,6 +190,7 @@ function PlaceEditorInner(props: {
   // one (see places.ts's normalizePlace), so hide them the moment the
   // checkbox is toggled, not just after save.
   const isHotel = category === "hotel";
+  const formId = useId();
 
   function save() {
     if (!name.trim()) return;
@@ -212,214 +219,264 @@ function PlaceEditorInner(props: {
     );
   }
 
+  const nameField = (
+    <label>
+      Name
+      <input
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        required
+        autoFocus={variant === "modal" || !place}
+      />
+    </label>
+  );
+  const categorySelect = (
+    <label>
+      Category
+      <select value={category} onChange={(e) => setCategory(e.target.value as Category)}>
+        {CATEGORIES.map((c) => (
+          <option key={c} value={c}>
+            {c}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+  const dwellField = !isHotel && (
+    <label>
+      Dwell (min)
+      <input type="number" min={0} max={1440} value={dwell} onChange={(e) => setDwell(e.target.value)} />
+    </label>
+  );
+  const hotelHint = isHotel && (
+    <p className="hint" role="note">
+      A hotel is a sleep base assigned in the Stays panel, not a stop the planner
+      schedules — dwell time, priority, appointments and opening hours don't apply.
+    </p>
+  );
+  const priorityField = (
+    <label>
+      Priority
+      <select value={priority} onChange={(e) => setPriority(Number(e.target.value) as 1 | 2 | 3)}>
+        <option value={1}>Must</option>
+        <option value={2}>Want</option>
+        <option value={3}>Nice to have</option>
+      </select>
+    </label>
+  );
+  const appointmentFields = (
+    <>
+      <label>
+        Appointment
+        <select value={appointmentDay} onChange={(e) => setAppointmentDay(e.target.value)}>
+          <option value="">(none)</option>
+          {days.map((d, i) => (
+            <option key={d.id} value={d.id}>
+              Day {i + 1} ({d.date})
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>
+        At
+        <input
+          type="time"
+          value={appointmentTime}
+          onChange={(e) => setAppointmentTime(e.target.value)}
+          disabled={!appointmentDay}
+        />
+      </label>
+    </>
+  );
+  const openingHoursFields = !isHotel && (
+    <>
+      <OpeningHoursEditor state={ohState} onChange={setOhState} days={days} timezone={timezone} />
+      {place?.osmId && (
+        <OpeningHoursOsmReview
+          osmId={place.osmId}
+          days={days}
+          timezone={timezone}
+          overpassBaseUrl={flags.overpassBaseUrl}
+          current={{ weekly: ohState.weekly, closedDates: ohState.closedDates, openingHours: ohState.openingHours }}
+          onApply={({ weekly, closedDates, openingHours }) =>
+            setOhState({ mode: "has_hours", weekly, closedDates, openingHours })
+          }
+        />
+      )}
+    </>
+  );
+  const latLngRow = (
+    <div className="row">
+      <label>
+        Lat
+        <input type="number" step="0.000001" value={lat} onChange={(e) => setLat(e.target.value)} />
+      </label>
+      <label>
+        Lng
+        <input type="number" step="0.000001" value={lng} onChange={(e) => setLng(e.target.value)} />
+      </label>
+    </div>
+  );
+  /* Visibility decision: keep this control visible under `routeFirst`
+     (nearly every user, since `solverStrategy` only lives in the
+     hidden DevPanel behind Ctrl/Cmd+Shift+D) rather than hiding it.
+     Region data a user enters under routeFirst is not lost or wasted
+     — it's exactly what clusterFirst reads the moment someone flips
+     the DevPanel switch — so hiding the field would make that data
+     invisible and effectively unrecoverable to set up in advance.
+     Instead the "only affects grouping under Cluster-first" hint
+     below (rendered whenever solverStrategy !== "clusterFirst")
+     explains why setting it appears to do nothing today, which is
+     what actually addresses the "control that does nothing" risk. */
+  const regionField = !isHotel && (
+    <label>
+      Region
+      {addingRegion ? (
+        <div className="row">
+          <input
+            value={region}
+            onChange={(e) => setRegion(e.target.value)}
+            placeholder="e.g. Shinjuku"
+            autoFocus
+          />
+          <button
+            type="button"
+            onClick={() => {
+              setAddingRegion(false);
+              setRegion(place?.region ?? "");
+            }}
+          >
+            Choose existing
+          </button>
+        </div>
+      ) : (
+        <select
+          value={region}
+          onChange={(e) => {
+            if (e.target.value === "__new__") {
+              setAddingRegion(true);
+              setRegion("");
+            } else {
+              setRegion(e.target.value);
+            }
+          }}
+        >
+          <option value="">(none — auto-assign)</option>
+          {regionOptions.map((r) => (
+            <option key={r} value={r}>
+              {r}
+            </option>
+          ))}
+          <option value="__new__">＋ New region…</option>
+        </select>
+      )}
+      {region ? (
+        <span
+          className={"badge" + (isAutoRegionName(region) ? " badge-info" : "")}
+          title={
+            isAutoRegionName(region)
+              ? "Named by auto-clustering. Pick a different region, or clear it back to “(none)” so auto-clustering can redo it."
+              : "Set manually — auto-clustering will never overwrite this."
+          }
+        >
+          {isAutoRegionName(region) ? "Auto-assigned" : "Custom"}
+        </span>
+      ) : (
+        <p className="hint" role="note">
+          Empty — the next Cluster-first solve will assign this to a district automatically.
+        </p>
+      )}
+      {flags.solverStrategy !== "clusterFirst" && (
+        <p className="hint" role="note">
+          Region only affects itinerary grouping when the Cluster-first solver strategy is
+          enabled (dev panel, Ctrl/Cmd+Shift+D) — with routeFirst it's kept but has no effect.
+        </p>
+      )}
+    </label>
+  );
+  const notesField = (
+    <label>
+      Notes
+      <textarea value={notes} onChange={(e) => setNotes(e.target.value)} rows={2} />
+    </label>
+  );
+  const hotelCheckboxRow = (
+    <div className="row">
+      <label>
+        <input
+          type="checkbox"
+          checked={isHotel}
+          onChange={(e) => setCategory(e.target.checked ? "hotel" : "other")}
+        />
+        This is a hotel
+      </label>
+      <small className="hint">Hotels can be assigned in the Stays panel.</small>
+    </div>
+  );
+  function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    save();
+  }
+
+  if (variant === "page") {
+    return (
+      <PhonePage
+        title={place ? "Edit place" : "New place"}
+        onBack={onClose}
+        action={{ label: "Save", form: formId }}
+      >
+        <form id={formId} className="place-page-form" onSubmit={handleSubmit}>
+          {nameField}
+          <div className="row">
+            {categorySelect}
+            {dwellField}
+          </div>
+          {hotelHint}
+          {!isHotel && (
+            <>
+              {priorityField}
+              <div className="row">{appointmentFields}</div>
+            </>
+          )}
+          {openingHoursFields}
+          {notesField}
+          {hotelCheckboxRow}
+          <details className="place-page-advanced">
+            <summary>Advanced</summary>
+            {latLngRow}
+            {regionField}
+          </details>
+          {onDelete && (
+            <button type="button" className="danger place-page-delete" onClick={onDelete}>
+              Delete place
+            </button>
+          )}
+        </form>
+      </PhonePage>
+    );
+  }
+
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <form
-        className="modal card"
-        onSubmit={(e) => {
-          e.preventDefault();
-          save();
-        }}
-      >
+      <form className="modal card" onSubmit={handleSubmit}>
         <h2>{place ? "Edit place" : "New place"}</h2>
-        <label>
-          Name
-          <input value={name} onChange={(e) => setName(e.target.value)} required autoFocus />
-        </label>
+        {nameField}
         <div className="row">
-          <label>
-            Category
-            <select value={category} onChange={(e) => setCategory(e.target.value as Category)}>
-              {CATEGORIES.map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </select>
-          </label>
-          {!isHotel && (
-            <label>
-              Dwell (min)
-              <input
-                type="number"
-                min={0}
-                max={1440}
-                value={dwell}
-                onChange={(e) => setDwell(e.target.value)}
-              />
-            </label>
-          )}
+          {categorySelect}
+          {dwellField}
         </div>
-        {isHotel && (
-          <p className="hint" role="note">
-            A hotel is a sleep base assigned in the Stays panel, not a stop the planner
-            schedules — dwell time, priority, appointments and opening hours don't apply.
-          </p>
-        )}
+        {hotelHint}
         {!isHotel && (
           <div className="row">
-            <label>
-              Priority
-              <select
-                value={priority}
-                onChange={(e) => setPriority(Number(e.target.value) as 1 | 2 | 3)}
-              >
-                <option value={1}>Must</option>
-                <option value={2}>Want</option>
-                <option value={3}>Nice to have</option>
-              </select>
-            </label>
-            <label>
-              Appointment
-              <select value={appointmentDay} onChange={(e) => setAppointmentDay(e.target.value)}>
-                <option value="">(none)</option>
-                {days.map((d, i) => (
-                  <option key={d.id} value={d.id}>
-                    Day {i + 1} ({d.date})
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              At
-              <input
-                type="time"
-                value={appointmentTime}
-                onChange={(e) => setAppointmentTime(e.target.value)}
-                disabled={!appointmentDay}
-              />
-            </label>
+            {priorityField}
+            {appointmentFields}
           </div>
         )}
-        {!isHotel && (
-          <>
-            <OpeningHoursEditor state={ohState} onChange={setOhState} days={days} timezone={timezone} />
-            {place?.osmId && (
-              <OpeningHoursOsmReview
-                osmId={place.osmId}
-                days={days}
-                timezone={timezone}
-                overpassBaseUrl={flags.overpassBaseUrl}
-                current={{ weekly: ohState.weekly, closedDates: ohState.closedDates, openingHours: ohState.openingHours }}
-                onApply={({ weekly, closedDates, openingHours }) =>
-                  setOhState({ mode: "has_hours", weekly, closedDates, openingHours })
-                }
-              />
-            )}
-          </>
-        )}
-        <div className="row">
-          <label>
-            Lat
-            <input
-              type="number"
-              step="0.000001"
-              value={lat}
-              onChange={(e) => setLat(e.target.value)}
-            />
-          </label>
-          <label>
-            Lng
-            <input
-              type="number"
-              step="0.000001"
-              value={lng}
-              onChange={(e) => setLng(e.target.value)}
-            />
-          </label>
-        </div>
-        {/* Visibility decision: keep this control visible under `routeFirst`
-            (nearly every user, since `solverStrategy` only lives in the
-            hidden DevPanel behind Ctrl/Cmd+Shift+D) rather than hiding it.
-            Region data a user enters under routeFirst is not lost or wasted
-            — it's exactly what clusterFirst reads the moment someone flips
-            the DevPanel switch — so hiding the field would make that data
-            invisible and effectively unrecoverable to set up in advance.
-            Instead the "only affects grouping under Cluster-first" hint
-            below (rendered whenever solverStrategy !== "clusterFirst")
-            explains why setting it appears to do nothing today, which is
-            what actually addresses the "control that does nothing" risk. */}
-        {!isHotel && (
-          <label>
-            Region
-            {addingRegion ? (
-              <div className="row">
-                <input
-                  value={region}
-                  onChange={(e) => setRegion(e.target.value)}
-                  placeholder="e.g. Shinjuku"
-                  autoFocus
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAddingRegion(false);
-                    setRegion(place?.region ?? "");
-                  }}
-                >
-                  Choose existing
-                </button>
-              </div>
-            ) : (
-              <select
-                value={region}
-                onChange={(e) => {
-                  if (e.target.value === "__new__") {
-                    setAddingRegion(true);
-                    setRegion("");
-                  } else {
-                    setRegion(e.target.value);
-                  }
-                }}
-              >
-                <option value="">(none — auto-assign)</option>
-                {regionOptions.map((r) => (
-                  <option key={r} value={r}>
-                    {r}
-                  </option>
-                ))}
-                <option value="__new__">＋ New region…</option>
-              </select>
-            )}
-            {region ? (
-              <span
-                className={"badge" + (isAutoRegionName(region) ? " badge-info" : "")}
-                title={
-                  isAutoRegionName(region)
-                    ? "Named by auto-clustering. Pick a different region, or clear it back to “(none)” so auto-clustering can redo it."
-                    : "Set manually — auto-clustering will never overwrite this."
-                }
-              >
-                {isAutoRegionName(region) ? "Auto-assigned" : "Custom"}
-              </span>
-            ) : (
-              <p className="hint" role="note">
-                Empty — the next Cluster-first solve will assign this to a district automatically.
-              </p>
-            )}
-            {flags.solverStrategy !== "clusterFirst" && (
-              <p className="hint" role="note">
-                Region only affects itinerary grouping when the Cluster-first solver strategy is
-                enabled (dev panel, Ctrl/Cmd+Shift+D) — with routeFirst it's kept but has no effect.
-              </p>
-            )}
-          </label>
-        )}
-        <label>
-          Notes
-          <textarea value={notes} onChange={(e) => setNotes(e.target.value)} rows={2} />
-        </label>
-        <div className="row">
-          <label>
-            <input
-              type="checkbox"
-              checked={isHotel}
-              onChange={(e) => setCategory(e.target.checked ? "hotel" : "other")}
-            />
-            This is a hotel
-          </label>
-          <small className="hint">Hotels can be assigned in the Stays panel.</small>
-        </div>
+        {openingHoursFields}
+        {latLngRow}
+        {regionField}
+        {notesField}
+        {hotelCheckboxRow}
         <div className="row end">
           {onDelete && (
             <button type="button" className="danger" onClick={onDelete}>
