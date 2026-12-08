@@ -1,4 +1,13 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+
+/**
+ * Element action sheets portal into (the phone screen root). Rendering in
+ * place would trap the backdrop inside whatever stacking context the caller
+ * sits in (e.g. `.phone-sheet`), leaving the top bar and FAB painted over it
+ * and tappable. Falls back to `document.body`.
+ */
+export const ActionSheetRoot = createContext<HTMLElement | null>(null);
 
 /**
  * Bottom-anchored modal list (iOS action-sheet style) for the phone layout:
@@ -17,6 +26,7 @@ export function ActionSheet({
   title?: string;
   children: ReactNode;
 }) {
+  const portalRoot = useContext(ActionSheetRoot);
   const panelRef = useRef<HTMLDivElement>(null);
   // Callers pass inline closures; keep the open/close effect keyed on `open` only.
   const onCloseRef = useRef(onClose);
@@ -37,7 +47,7 @@ export function ActionSheet({
   }, [open]);
 
   if (!open) return null;
-  return (
+  return createPortal(
     <div className="action-sheet-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
       <div
         ref={panelRef}
@@ -50,6 +60,7 @@ export function ActionSheet({
         {title && <div className="action-sheet-title">{title}</div>}
         {children}
       </div>
-    </div>
+    </div>,
+    portalRoot ?? document.body,
   );
 }

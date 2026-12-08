@@ -20,7 +20,7 @@ import { generateUsingClusterFirst } from "../../generateClusterFirst";
 import { useIsLandscapePhone } from "../../phone/layout";
 import { releaseSnap, snapHeightPx, tapSnap, type Snap } from "../../phone/sheetSnap";
 import { computePeek, defaultDayIndex, localTodayIso } from "../../phone/peek";
-import { ActionSheet } from "./ActionSheet";
+import { ActionSheet, ActionSheetRoot } from "./ActionSheet";
 import { DayChips } from "./DayChips";
 import { PeekCard } from "./PeekCard";
 import { PhoneDayList } from "./PhoneDayList";
@@ -108,7 +108,14 @@ export function MobileTripScreen() {
   const [page, setPage] = useState<OpenPage>(null);
 
   // Layout measurements driving the snap heights.
-  const rootRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  // Where action sheets portal to: above the top bar, sheet and FAB, but
+  // still inside this screen's stacking context (under toasts and pages).
+  const [sheetRoot, setSheetRoot] = useState<HTMLDivElement | null>(null);
+  const setRoot = useCallback((el: HTMLDivElement | null) => {
+    rootRef.current = el;
+    setSheetRoot(el);
+  }, []);
   const topBarRef = useRef<HTMLElement>(null);
   const sheetRef = useRef<HTMLElement>(null);
   const peekRef = useRef<HTMLDivElement>(null);
@@ -295,196 +302,198 @@ export function MobileTripScreen() {
   }
 
   return (
-    <div className={"phone-trip" + (isLandscape ? " landscape" : "")} ref={rootRef}>
-      <header className="phone-topbar" ref={topBarRef}>
-        <button type="button" className="phone-icon-btn" onClick={closeTrip} aria-label="Back to trips">
-          <BackIcon />
-        </button>
-        <h1 className="phone-trip-name" title={trip.name}>{trip.name}</h1>
-        {solving && <span className="spinner" role="status" aria-label="Planning…" title="Solver running" />}
-        <SyncBadge />
-        {saveState === "error" && (
-          <span className="phone-save-error" role="img" aria-label={`Not saved: ${saveError ?? ""}`} title={`Not saved: ${saveError ?? ""}`} />
-        )}
-        <button
-          type="button"
-          className="phone-icon-btn"
-          onClick={() => setMenuOpen(true)}
-          aria-label="Trip menu"
-          aria-haspopup="dialog"
-          aria-expanded={menuOpen}
-        >
-          <MoreIcon />
-        </button>
-      </header>
-
-      <div className="phone-trip-body">
-        <div className="phone-map">
-          <MapView />
-        </div>
-
-        {(isLandscape || snap !== "full") && (
-          <button
-            type="button"
-            className="phone-fab"
-            style={isLandscape ? undefined : { bottom: sheetHeight + 12 }}
-            onClick={() => setPage("addPlace")}
-            aria-label="Add place"
-          >
-            <PlusIcon />
+    <ActionSheetRoot.Provider value={sheetRoot}>
+      <div className={"phone-trip" + (isLandscape ? " landscape" : "")} ref={setRoot}>
+        <header className="phone-topbar" ref={topBarRef}>
+          <button type="button" className="phone-icon-btn" onClick={closeTrip} aria-label="Back to trips">
+            <BackIcon />
           </button>
-        )}
-
-        <section
-          ref={sheetRef}
-          className={"phone-sheet" + (dragHeight !== null ? " dragging" : "") + (snap === "full" ? " full" : "")}
-          style={isLandscape ? undefined : { height: sheetHeight }}
-          aria-label="Itinerary"
-        >
-          <div className="phone-sheet-peek" ref={peekRef}>
-            {!isLandscape && (
-              <div
-                className="phone-sheet-handle"
-                role="separator"
-                aria-orientation="horizontal"
-                aria-label="Resize itinerary sheet"
-                aria-valuemin={0}
-                aria-valuemax={2}
-                aria-valuenow={SNAP_ORDER.indexOf(snap)}
-                aria-valuetext={snap}
-                tabIndex={0}
-                onPointerDown={handlePointerDown}
-                onPointerMove={handlePointerMove}
-                onPointerUp={handlePointerUp}
-                onPointerCancel={handlePointerCancel}
-                onKeyDown={handleHandleKeyDown}
-              />
-            )}
-            {dirty && (
-              <div className="phone-regen-banner">
-                <span>
-                  {pendingChanges} change{pendingChanges === 1 ? "" : "s"} not planned yet
-                </span>
-                <button type="button" onClick={regenerate} disabled={solving}>
-                  Regenerate
-                </button>
-              </div>
-            )}
-            <DayChips days={trip.days} selectedIndex={dayIndex} todayIso={todayIso} onSelect={selectDay} />
-            <PeekCard peek={peek} trip={trip} dayIndex={dayIndex} solving={solving} onRegenerate={regenerate} />
-          </div>
-          <div className="phone-sheet-body">
-            <PhoneDayList
-              dayIndex={dayIndex}
-              onOpenDaySettings={(i) => setPage({ daySettings: i })}
-              onEditPlace={(id) => openPlaceEditor(id)}
-            />
-          </div>
-        </section>
-      </div>
-
-      <ActionSheet open={menuOpen} onClose={closeMenu} title="Trip menu">
-        <div className="action-sheet-info tnum">
-          {stats ? (
-            <>
-              <span>
-                <strong>{formatDuration(stats.totalTravelMin)}</strong> travel
-              </span>
-              <span>
-                <strong>{formatDuration(stats.totalWaitMin)}</strong> wait
-              </span>
-            </>
-          ) : (
-            <span>Planning…</span>
+          <h1 className="phone-trip-name" title={trip.name}>{trip.name}</h1>
+          {solving && <span className="spinner" role="status" aria-label="Planning…" title="Solver running" />}
+          <SyncBadge />
+          {saveState === "error" && (
+            <span className="phone-save-error" role="img" aria-label={`Not saved: ${saveError ?? ""}`} title={`Not saved: ${saveError ?? ""}`} />
           )}
-        </div>
-        <div className="action-sheet-item mode-toggle" role="radiogroup" aria-label="Travel mode">
           <button
             type="button"
-            role="radio"
-            aria-checked={!carOnly}
-            className={"mode-toggle-option" + (!carOnly ? " active" : "")}
-            onClick={() => setCarOnly(false)}
+            className="phone-icon-btn"
+            onClick={() => setMenuOpen(true)}
+            aria-label="Trip menu"
+            aria-haspopup="dialog"
+            aria-expanded={menuOpen}
           >
-            Walk
+            <MoreIcon />
+          </button>
+        </header>
+
+        <div className="phone-trip-body">
+          <div className="phone-map">
+            <MapView />
+          </div>
+
+          {(isLandscape || snap !== "full") && (
+            <button
+              type="button"
+              className="phone-fab"
+              style={isLandscape ? undefined : { bottom: sheetHeight + 12 }}
+              onClick={() => setPage("addPlace")}
+              aria-label="Add place"
+            >
+              <PlusIcon />
+            </button>
+          )}
+
+          <section
+            ref={sheetRef}
+            className={"phone-sheet" + (dragHeight !== null ? " dragging" : "") + (snap === "full" ? " full" : "")}
+            style={isLandscape ? undefined : { height: sheetHeight }}
+            aria-label="Itinerary"
+          >
+            <div className="phone-sheet-peek" ref={peekRef}>
+              {!isLandscape && (
+                <div
+                  className="phone-sheet-handle"
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label="Resize itinerary sheet"
+                  aria-valuemin={0}
+                  aria-valuemax={2}
+                  aria-valuenow={SNAP_ORDER.indexOf(snap)}
+                  aria-valuetext={snap}
+                  tabIndex={0}
+                  onPointerDown={handlePointerDown}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUp}
+                  onPointerCancel={handlePointerCancel}
+                  onKeyDown={handleHandleKeyDown}
+                />
+              )}
+              {dirty && (
+                <div className="phone-regen-banner">
+                  <span>
+                    {pendingChanges} change{pendingChanges === 1 ? "" : "s"} not planned yet
+                  </span>
+                  <button type="button" onClick={regenerate} disabled={solving}>
+                    Regenerate
+                  </button>
+                </div>
+              )}
+              <DayChips days={trip.days} selectedIndex={dayIndex} todayIso={todayIso} onSelect={selectDay} />
+              <PeekCard peek={peek} trip={trip} dayIndex={dayIndex} solving={solving} onRegenerate={regenerate} />
+            </div>
+            <div className="phone-sheet-body">
+              <PhoneDayList
+                dayIndex={dayIndex}
+                onOpenDaySettings={(i) => setPage({ daySettings: i })}
+                onEditPlace={(id) => openPlaceEditor(id)}
+              />
+            </div>
+          </section>
+        </div>
+
+        <ActionSheet open={menuOpen} onClose={closeMenu} title="Trip menu">
+          <div className="action-sheet-info tnum">
+            {stats ? (
+              <>
+                <span>
+                  <strong>{formatDuration(stats.totalTravelMin)}</strong> travel
+                </span>
+                <span>
+                  <strong>{formatDuration(stats.totalWaitMin)}</strong> wait
+                </span>
+              </>
+            ) : (
+              <span>Planning…</span>
+            )}
+          </div>
+          <div className="action-sheet-item mode-toggle" role="radiogroup" aria-label="Travel mode">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={!carOnly}
+              className={"mode-toggle-option" + (!carOnly ? " active" : "")}
+              onClick={() => setCarOnly(false)}
+            >
+              Walk
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={carOnly}
+              className={"mode-toggle-option" + (carOnly ? " active" : "")}
+              onClick={() => setCarOnly(true)}
+            >
+              Car
+            </button>
+          </div>
+          <button type="button" className="action-sheet-item" onClick={undo} disabled={past.length === 0}>
+            Undo
+          </button>
+          <button type="button" className="action-sheet-item" onClick={redo} disabled={future.length === 0}>
+            Redo
+          </button>
+          <button type="button" className="action-sheet-item" onClick={act(regenerate)} disabled={solving}>
+            Regenerate
           </button>
           <button
             type="button"
-            role="radio"
-            aria-checked={carOnly}
-            className={"mode-toggle-option" + (carOnly ? " active" : "")}
-            onClick={() => setCarOnly(true)}
+            className="action-sheet-item"
+            onClick={act(() => generateUsingClusterFirst({ mutateTrip, regenerate }))}
+            disabled={solving}
           >
-            Car
+            Generate using clusterFirst
           </button>
-        </div>
-        <button type="button" className="action-sheet-item" onClick={undo} disabled={past.length === 0}>
-          Undo
-        </button>
-        <button type="button" className="action-sheet-item" onClick={redo} disabled={future.length === 0}>
-          Redo
-        </button>
-        <button type="button" className="action-sheet-item" onClick={act(regenerate)} disabled={solving}>
-          Regenerate
-        </button>
-        <button
-          type="button"
-          className="action-sheet-item"
-          onClick={act(() => generateUsingClusterFirst({ mutateTrip, regenerate }))}
-          disabled={solving}
-        >
-          Generate using clusterFirst
-        </button>
-        <button type="button" className="action-sheet-item" onClick={act(() => setPage("stays"))}>
-          Stays &amp; rentals
-          <ChevronRightIcon />
-        </button>
-        <button type="button" className="action-sheet-item" onClick={act(() => void handleShare())}>
-          Share
-        </button>
-        <button type="button" className="action-sheet-item" onClick={act(() => void handleExport())}>
-          Export JSON
-        </button>
-        <button type="button" className="action-sheet-item" onClick={act(() => fileRef.current?.click())}>
-          Import…
-        </button>
-      </ActionSheet>
-      <input
-        ref={fileRef}
-        type="file"
-        accept="application/json,.json"
-        hidden
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          if (f) void handleImportFile(f);
-          e.target.value = "";
-        }}
-      />
+          <button type="button" className="action-sheet-item" onClick={act(() => setPage("stays"))}>
+            Stays &amp; rentals
+            <ChevronRightIcon />
+          </button>
+          <button type="button" className="action-sheet-item" onClick={act(() => void handleShare())}>
+            Share
+          </button>
+          <button type="button" className="action-sheet-item" onClick={act(() => void handleExport())}>
+            Export JSON
+          </button>
+          <button type="button" className="action-sheet-item" onClick={act(() => fileRef.current?.click())}>
+            Import…
+          </button>
+        </ActionSheet>
+        <input
+          ref={fileRef}
+          type="file"
+          accept="application/json,.json"
+          hidden
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleImportFile(f);
+            e.target.value = "";
+          }}
+        />
 
-      {page === "addPlace" && (
-        <PhonePage title="Add place" onBack={closePage}>
-          <SearchBox
-            autoFocus
-            onAdded={(id) => {
-              setPage(null);
-              openPlaceEditor(id);
-            }}
-          />
-        </PhonePage>
-      )}
-      {page === "stays" && (
-        <PhonePage title="Stays & rentals" onBack={closePage}>
-          <StaysPanel />
-        </PhonePage>
-      )}
-      {page !== null && typeof page === "object" && trip.days[page.daySettings] && (
-        <PhonePage title={`Day ${page.daySettings + 1} settings`} onBack={closePage}>
-          {/* DaySettings already includes DayLocationFields (wake-up/sleep locations). */}
-          <DaySettings dayIndex={page.daySettings} />
-        </PhonePage>
-      )}
+        {page === "addPlace" && (
+          <PhonePage title="Add place" onBack={closePage}>
+            <SearchBox
+              autoFocus
+              onAdded={(id) => {
+                setPage(null);
+                openPlaceEditor(id);
+              }}
+            />
+          </PhonePage>
+        )}
+        {page === "stays" && (
+          <PhonePage title="Stays & rentals" onBack={closePage}>
+            <StaysPanel />
+          </PhonePage>
+        )}
+        {page !== null && typeof page === "object" && trip.days[page.daySettings] && (
+          <PhonePage title={`Day ${page.daySettings + 1} settings`} onBack={closePage}>
+            {/* DaySettings already includes DayLocationFields (wake-up/sleep locations). */}
+            <DaySettings dayIndex={page.daySettings} />
+          </PhonePage>
+        )}
 
-      <PlaceEditor />
-    </div>
+        <PlaceEditor />
+      </div>
+    </ActionSheetRoot.Provider>
   );
 }
