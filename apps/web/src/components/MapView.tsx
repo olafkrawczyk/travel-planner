@@ -770,6 +770,14 @@ function MapViewInner() {
     setActiveDayId(focusDayId);
     const coords = getDayCoordinates(trip, itinerary, focusDayId);
     if (coords.length > 0) {
+      // A layout change (phone rotation) can request a fit before MapLibre's
+      // own ResizeObserver has caught up; fitting a stale canvas frames the
+      // day off-screen. Sync the canvas to the container first.
+      const container = map.getContainer();
+      const canvas = map.getCanvas();
+      if (container.clientWidth !== canvas.clientWidth || container.clientHeight !== canvas.clientHeight) {
+        map.resize();
+      }
       fitDayBounds(map, coords, containerRef.current, false);
     }
     // Clear so clicking the same day again re-triggers the fit.

@@ -195,7 +195,11 @@ export function MobileTripScreen() {
   useEffect(() => {
     if (prevLandscapeRef.current === isLandscape) return;
     prevLandscapeRef.current = isLandscape;
-    if (selectedDayId) focusDay(selectedDayId);
+    if (!selectedDayId) return;
+    // Wait a frame: the new orientation's sheet width/height is measured and
+    // published as the map inset in the commits that follow this one.
+    const raf = requestAnimationFrame(() => focusDay(selectedDayId));
+    return () => cancelAnimationFrame(raf);
   }, [isLandscape, selectedDayId, focusDay]);
 
   const closeMenu = useCallback(() => setMenuOpen(false), []);
