@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { nextDayTime, parseLegMinutes } from "./Timeline";
+import { nextDayTime, parseLegMinutes, togglePinnedOrder } from "./Timeline";
 
 describe("nextDayTime (day start/end commit guard)", () => {
   it("returns the new time when changed", () => {
@@ -24,5 +24,25 @@ describe("parseLegMinutes", () => {
     expect(parseLegMinutes("")).toBeNull();
     expect(parseLegMinutes("abc")).toBeNull();
     expect(parseLegMinutes("-3")).toBeNull();
+  });
+});
+
+describe("togglePinnedOrder (PinToggle recipe)", () => {
+  it("adds a place to an unpinned day", () => {
+    const day: { pinnedOrder?: string[] } = {};
+    togglePinnedOrder(day, "a");
+    expect(day.pinnedOrder).toEqual(["a"]);
+  });
+  it("appends to an existing order", () => {
+    const day: { pinnedOrder?: string[] } = { pinnedOrder: ["a"] };
+    togglePinnedOrder(day, "b");
+    expect(day.pinnedOrder).toEqual(["a", "b"]);
+  });
+  it("removes a pinned place and clears the list when it empties", () => {
+    const day: { pinnedOrder?: string[] } = { pinnedOrder: ["a", "b"] };
+    togglePinnedOrder(day, "a");
+    expect(day.pinnedOrder).toEqual(["b"]);
+    togglePinnedOrder(day, "b");
+    expect(day.pinnedOrder).toBeUndefined();
   });
 });

@@ -99,7 +99,7 @@ function placeOf(places: Place[], id: string): Place | undefined {
   return places.find((p) => p.id === id);
 }
 
-function gmapsLink(from: Place | undefined, to: Place | undefined, mode: string): string {
+export function gmapsLink(from: Place | undefined, to: Place | undefined, mode: string): string {
   if (!from || !to) return "#";
   const url = new URL("https://www.google.com/maps/dir/");
   url.searchParams.set("api", "1");
@@ -628,7 +628,7 @@ function DaySection(props: {
 /** Day settings: start/end times, fixed start/end locations (intercity
  *  transfer days), and manual travel overrides; bases are read-only info
  *  (stays panel is the source of truth). */
-function DaySettings({ dayIndex }: { dayIndex: number }) {
+export function DaySettings({ dayIndex }: { dayIndex: number }) {
   const trip = useStore((s) => s.currentTrip)!;
   const mutateTrip = useStore((s) => s.mutateTrip);
   const day = trip.days[dayIndex]!;
@@ -682,7 +682,7 @@ function DaySettings({ dayIndex }: { dayIndex: number }) {
  * city's hotel — so a long-haul travel day can be declared explicitly
  * instead of left to the solver's distance heuristic.
  */
-function DayLocationFields({ dayIndex }: { dayIndex: number }) {
+export function DayLocationFields({ dayIndex }: { dayIndex: number }) {
   const trip = useStore((s) => s.currentTrip)!;
   const mutateTrip = useStore((s) => s.mutateTrip);
   const day = trip.days[dayIndex]!;
@@ -920,6 +920,15 @@ function LegRow({
   );
 }
 
+/** Pin/unpin a place's relative position on a day (mutates the draft day):
+ *  shared by the desktop PinToggle and the phone stop details sheet. */
+export function togglePinnedOrder(day: { pinnedOrder?: string[] }, placeId: string): void {
+  const list = new Set(day.pinnedOrder ?? []);
+  if (list.has(placeId)) list.delete(placeId);
+  else list.add(placeId);
+  day.pinnedOrder = list.size > 0 ? [...list] : undefined;
+}
+
 function PinToggle({ placeId, dayIndex }: { placeId: string; dayIndex: number }) {
   const trip = useStore((s) => s.currentTrip);
   const mutateTrip = useStore((s) => s.mutateTrip);
@@ -932,11 +941,7 @@ function PinToggle({ placeId, dayIndex }: { placeId: string; dayIndex: number })
       aria-pressed={pinned}
       onClick={() =>
         mutateTrip((draft) => {
-          const day = draft.days[dayIndex]!;
-          const list = new Set(day.pinnedOrder ?? []);
-          if (list.has(placeId)) list.delete(placeId);
-          else list.add(placeId);
-          day.pinnedOrder = list.size > 0 ? [...list] : undefined;
+          togglePinnedOrder(draft.days[dayIndex]!, placeId);
         })
       }
     >

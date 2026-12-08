@@ -20,6 +20,7 @@ import { computePeek, defaultDayIndex, localTodayIso } from "../../phone/peek";
 import { ActionSheet } from "./ActionSheet";
 import { DayChips } from "./DayChips";
 import { PeekCard } from "./PeekCard";
+import { PhoneDayList } from "./PhoneDayList";
 
 /** Full-screen editing pages opened from the sheet/menu (Task 9 fills them in). */
 type PhonePage = null | "addPlace" | "stays" | { daySettings: number };
@@ -88,6 +89,7 @@ export function MobileTripScreen() {
   const exportTripJson = useStore((s) => s.exportTripJson);
   const importTripJson = useStore((s) => s.importTripJson);
   const setToast = useStore((s) => s.setToast);
+  const openPlaceEditor = useStore((s) => s.openPlaceEditor);
   const setMapBottomInset = useStore((s) => s.setMapBottomInset);
   const setMapLeftInset = useStore((s) => s.setMapLeftInset);
 
@@ -363,10 +365,11 @@ export function MobileTripScreen() {
             <PeekCard peek={peek} trip={trip} dayIndex={dayIndex} solving={solving} onRegenerate={regenerate} />
           </div>
           <div className="phone-sheet-body">
-            {/* Task 8: <PhoneDayList dayIndex={dayIndex}
-                onOpenDaySettings={(i) => setPage({ daySettings: i })}
-                onEditPlace={(id) => openPlaceEditor(id)} /> */}
-            <div className="phone-daylist-placeholder" />
+            <PhoneDayList
+              dayIndex={dayIndex}
+              onOpenDaySettings={(i) => setPage({ daySettings: i })}
+              onEditPlace={(id) => openPlaceEditor(id)}
+            />
           </div>
         </section>
       </div>
