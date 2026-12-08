@@ -153,3 +153,16 @@ describe("TripSchema integrity", () => {
     expect(TripSchema.safeParse(baseTrip()).success).toBe(true);
   });
 });
+
+describe("visitedPlaceIds (v5)", () => {
+  it("migrates a v4 trip to v5 with an empty visited list", () => {
+    const t = parseTrip({ ...baseTrip(), schemaVersion: 4 });
+    expect(t.schemaVersion).toBe(5);
+    expect(t.visitedPlaceIds).toEqual([]);
+  });
+  it("round-trips visited ids", () => {
+    const base = baseTrip();
+    const id = (base.places as { id: string }[])[0]!.id;
+    expect(parseTrip({ ...base, visitedPlaceIds: [id] }).visitedPlaceIds).toEqual([id]);
+  });
+});

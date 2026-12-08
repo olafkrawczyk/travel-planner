@@ -43,6 +43,7 @@ function makeTrip(places: Place[], dayCount: number, hotelId = "hotel"): Trip {
     places: [hotel, ...places],
     travelOverrides: [],
     carRentals: [],
+    visitedPlaceIds: [],
     settings: {
       carOnly: false,
       solverStrategy: "clusterFirst",

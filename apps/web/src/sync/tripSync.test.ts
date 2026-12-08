@@ -19,6 +19,7 @@ function trip(name: string): Trip {
     places: [{ id: "h", name: "Hotel", lat: 1, lng: 1, category: "hotel", dwellMin: 0, priority: 3 }],
     travelOverrides: [],
     carRentals: [],
+    visitedPlaceIds: [],
     settings: {} as Trip["settings"],
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",

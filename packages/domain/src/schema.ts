@@ -2,7 +2,7 @@ import { z } from "zod";
 import { parseHHMM } from "./time";
 
 /** Stored-data schema version. Bump when schemas change; migrations live in migrations.ts. */
-export const schemaVersion = 4;
+export const schemaVersion = 5;
 
 export const IdSchema = z.string().min(1);
 
@@ -324,6 +324,9 @@ export const TripSchema = z.object({
    *  payloads validate unchanged; migration adds `carRentals: []` (see
    *  `migrations` below). */
   carRentals: z.array(CarRentalSchema).max(50).default([]),
+  /** Place ids the travellers have checked off. Display-only; not a solver
+   *  input. Optional-with-default so v4 payloads validate unchanged. */
+  visitedPlaceIds: z.array(IdSchema).max(MAX_TRIP_PLACES).default([]),
   settings: TripSettingsSchema,
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -458,6 +461,10 @@ export const migrations: Record<number, Migration> = {
   // migration records the version bump's justification and seeds the empty
   // list explicitly so post-migration data always carries the field.
   4: (t) => ({ ...t, carRentals: Array.isArray(t.carRentals) ? t.carRentals : [] }),
+  // v4 → v5: `Trip.visitedPlaceIds` added (additive, optional-with-default in
+  // the zod schema). The migration seeds the empty list explicitly so
+  // post-migration data always carries the field.
+  5: (t) => ({ ...t, visitedPlaceIds: Array.isArray(t.visitedPlaceIds) ? t.visitedPlaceIds : [] }),
 };
 
 const WEEKDAY_BY_JS_DAY: readonly Weekday[] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
