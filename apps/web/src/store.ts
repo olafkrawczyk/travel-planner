@@ -792,6 +792,19 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         trip = row.trip;
         rev = row.rev;
       }
+      // A collaborator only ticked places visited: show it without
+      // re-planning, a toast or a dirty flag.
+      const prev = get().currentTrip;
+      if (prev && onlyVisitedChanged(prev, trip)) {
+        set((s) => ({
+          currentTrip: trip,
+          currentTripRev: rev,
+          trips: s.trips.map((t) => (t.id === localId ? trip : t)),
+          past: [],
+          future: [],
+        }));
+        return true;
+      }
       // Any solve in flight was planning the previous version — drop it.
       invalidateSolves();
       set((s) => ({

@@ -301,6 +301,35 @@ describe("sync lifecycle", () => {
     expect(repo.trips.get(trip.id)?.trip.name).toBe("Theirs");
   });
 
+  it("a collaborator's visited-only change is applied silently", async () => {
+    const trip = makeTrip("Mine");
+    await seed(trip, true);
+    await useStore.getState().openTrip(trip.id);
+    useStore.setState({ dirty: false, pendingChanges: 0, toast: null, toasts: [], past: [trip] });
+    h.solve.mockClear();
+    const before = useStore.getState();
+    await lastSync().deps.onRemoteTrip({ ...trip, visitedPlaceIds: ["p1"] }, 5);
+    const s = useStore.getState();
+    expect(s.currentTrip?.visitedPlaceIds).toEqual(["p1"]);
+    expect(s.trips.find((t) => t.id === trip.id)?.visitedPlaceIds).toEqual(["p1"]);
+    expect(h.solve).not.toHaveBeenCalled();
+    expect(s.toast).toBeNull();
+    expect(s.toasts).toBe(before.toasts);
+    expect(s.dirty).toBe(false);
+    expect(s.pendingChanges).toBe(0);
+    expect(s.past).toEqual([]);
+  });
+
+  it("a visited change together with another edit toasts and regenerates", async () => {
+    const trip = makeTrip("Mine");
+    await seed(trip, true);
+    await useStore.getState().openTrip(trip.id);
+    h.solve.mockClear();
+    await lastSync().deps.onRemoteTrip({ ...trip, name: "Theirs", visitedPlaceIds: ["p1"] }, 5);
+    expect(h.solve).toHaveBeenCalledTimes(1);
+    expect(useStore.getState().toast).toBe("Trip updated by a collaborator");
+  });
+
   it("a declined collaborator update does not start a solve", async () => {
     const trip = makeTrip("Mine");
     await seed(trip, true);
