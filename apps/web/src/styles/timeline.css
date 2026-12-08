@@ -467,6 +467,12 @@
   cursor: pointer;
 }
 .visited-check[aria-checked="true"] { color: var(--text); }
+/* The 16px box is a mouse-sized target; give touch (iPad) a real 36×32px hit
+ * area. A real box rather than an ::after overlay, so it never steals taps
+ * from the stop name next to it. */
+@media (pointer: coarse) {
+  .visited-check { min-width: 36px; min-height: 32px; }
+}
 .track-stop.visited .stop-name {
   color: var(--text-muted);
   text-decoration: line-through;
