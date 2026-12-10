@@ -18,6 +18,7 @@ export interface CachedMatrix {
 export interface MatrixCache {
   get(key: string): Promise<CachedMatrix | undefined>;
   put(entry: CachedMatrix): Promise<void>;
+  cleanStale?(maxEntries?: number, maxAgeMs?: number): Promise<number>;
 }
 
 export interface CacheCoord {
@@ -31,27 +32,70 @@ export function matrixCacheKey(coords: CacheCoord[], profile: string, baseUrl: s
   return `${baseUrl}|${profile}|${rounded}`;
 }
 
-/** Dexie/IndexedDB-backed `MatrixCache`. */
+const HOT_CACHE_MAX = 5;
+const DEFAULT_MAX_ENTRIES = 50;
+const DEFAULT_MAX_AGE_MS = 30 * 86_400_000;
+
+/** Dexie/IndexedDB-backed `MatrixCache` with a small in-memory LRU hot cache. */
 export class DexieMatrixCache implements MatrixCache {
   private db: Dexie;
   private cache: Table<CachedMatrix, string>;
+  private hot = new Map<string, CachedMatrix>();
 
   constructor(name = "travel-planner-matrix") {
     this.db = new Dexie(name);
     this.db.version(1).stores({ matrixCache: "key" });
+    this.db.version(2).stores({ matrixCache: "key, fetchedAt" });
     this.cache = this.db.table("matrixCache");
   }
 
+  private hotSet(key: string, entry: CachedMatrix): void {
+    if (this.hot.has(key)) {
+      this.hot.delete(key);
+    } else if (this.hot.size >= HOT_CACHE_MAX) {
+      const oldest = this.hot.keys().next().value;
+      if (oldest !== undefined) this.hot.delete(oldest);
+    }
+    this.hot.set(key, entry);
+  }
+
   async get(key: string): Promise<CachedMatrix | undefined> {
-    return this.cache.get(key);
+    const cached = this.hot.get(key);
+    if (cached !== undefined) {
+      this.hot.delete(key);
+      this.hot.set(key, cached);
+      return cached;
+    }
+    const entry = await this.cache.get(key);
+    if (entry) this.hotSet(key, entry);
+    return entry;
   }
 
   async put(entry: CachedMatrix): Promise<void> {
     await this.cache.put(entry);
+    this.hotSet(entry.key, entry);
+  }
+
+  /** Evict entries older than `maxAgeMs` and trim oldest excess entries above `maxEntries`. */
+  async cleanStale(maxEntries = DEFAULT_MAX_ENTRIES, maxAgeMs = DEFAULT_MAX_AGE_MS): Promise<number> {
+    const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
+    let deleted = await this.cache.where("fetchedAt").below(cutoff).delete();
+    const remaining = await this.cache.count();
+    const excess = remaining - maxEntries;
+    if (excess > 0) {
+      const oldestKeys = await this.cache.orderBy("fetchedAt").limit(excess).primaryKeys();
+      if (oldestKeys.length > 0) {
+        await this.cache.bulkDelete(oldestKeys);
+        deleted += oldestKeys.length;
+      }
+    }
+    this.hot.clear();
+    return deleted;
   }
 
   /** Delete the underlying database (used by tests to reset isolated DBs). */
   async deleteDatabase(): Promise<void> {
+    this.hot.clear();
     this.db.close();
     await Dexie.delete(this.db.name);
   }

@@ -199,4 +199,33 @@ describe("deriveWeeklyProposal", () => {
     }
     expect(proposal!.exceptions).toEqual({});
   });
+
+  it("handles unsorted dates in expandOpeningHours identically to sorted dates", () => {
+    const sorted = ["2026-04-01", "2026-04-02", "2026-04-04", "2026-04-05"];
+    const unsorted = ["2026-04-04", "2026-04-01", "2026-04-05", "2026-04-02"];
+    expect(expandOpeningHours("Mo-Fr 09:00-17:00; Sa 10:00-14:00", unsorted)).toEqual(
+      expandOpeningHours("Mo-Fr 09:00-17:00; Sa 10:00-14:00", sorted),
+    );
+  });
+
+  it("breaks count ties preferring open over closed, then earliest occurrence", () => {
+    // Two Mondays: one closed, one open -> open wins.
+    const openVsClosed = deriveWeeklyProposal(
+      { "2026-04-13": [{ start: "10:00", end: "16:00" }] },
+      ["2026-04-06", "2026-04-13"],
+    );
+    expect(openVsClosed!.weekly.mon).toEqual({ kind: "open", windows: [{ start: "10:00", end: "16:00" }] });
+    expect(openVsClosed!.exceptions).toEqual({ "2026-04-06": "closed" });
+
+    // Two Mondays with distinct open windows -> earliest occurrence wins.
+    const openVsOpen = deriveWeeklyProposal(
+      {
+        "2026-04-06": [{ start: "09:00", end: "12:00" }],
+        "2026-04-13": [{ start: "10:00", end: "18:00" }],
+      },
+      ["2026-04-06", "2026-04-13"],
+    );
+    expect(openVsOpen!.weekly.mon).toEqual({ kind: "open", windows: [{ start: "09:00", end: "12:00" }] });
+    expect(openVsOpen!.exceptions).toEqual({ "2026-04-13": [{ start: "10:00", end: "18:00" }] });
+  });
 });

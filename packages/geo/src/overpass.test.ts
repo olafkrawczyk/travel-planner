@@ -293,4 +293,40 @@ describe("OverpassClient shared rate limiter", () => {
       vi.useRealTimers();
     }
   });
+
+  it("shares the module-level cache across separate client instances and returns shallow copies", async () => {
+    const fetchA = vi.fn().mockImplementation(() => jsonResponse(wayPayload));
+    const fetchB = vi.fn().mockImplementation(() => jsonResponse(wayPayload));
+    const clientA = new OverpassClient({ fetchFn: fetchA });
+    const clientB = new OverpassClient({ fetchFn: fetchB });
+
+    const first = await clientA.fetchOsmTags("W/123");
+    expect(first).not.toBeNull();
+    first!.opening_hours = "MUTATED";
+
+    const second = await clientB.fetchOsmTags("w/123");
+    expect(fetchA).toHaveBeenCalledTimes(1);
+    expect(fetchB).not.toHaveBeenCalled();
+    expect(second?.opening_hours).toBe("Mo-Fr 09:00-17:00; Sa 10:00-14:00");
+  });
+
+  it("aborts a hung request via timeoutMs without deadlocking the shared queue", async () => {
+    let calls = 0;
+    const fetchFn = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      calls++;
+      if (calls === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+        });
+      }
+      return Promise.resolve(jsonResponse(wayPayload));
+    });
+    const client = new OverpassClient({ fetchFn, timeoutMs: 20 });
+    const p1 = client.fetchOsmTags("W/999").catch((e: unknown) => e);
+    const p2 = client.fetchOsmTags("W/123");
+    const [err, ok] = await Promise.all([p1, p2]);
+    expect(fetchFn.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+    expect(err).toBeInstanceOf(OverpassError);
+    expect(ok?.opening_hours).toBe("Mo-Fr 09:00-17:00; Sa 10:00-14:00");
+  });
 });

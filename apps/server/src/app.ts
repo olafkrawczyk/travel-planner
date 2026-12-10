@@ -85,7 +85,9 @@ export function createApp({ config, store, hub, limiters }: AppDeps): Hono {
     if (!UUID_V4.test(id)) return err(c, 400, "bad-id");
     const row = store.get(id.toLowerCase());
     if (!row) return err(c, 404, "not-found");
-    return c.json({ trip: JSON.parse(row.json), rev: row.rev });
+    return c.body(`{"trip":${row.json},"rev":${row.rev}}`, 200, {
+      "Content-Type": "application/json; charset=UTF-8",
+    });
   });
 
   app.post("/api/trips/:id", async (c) => {
@@ -99,15 +101,15 @@ export function createApp({ config, store, hub, limiters }: AppDeps): Hono {
     if (typeof baseRev !== "number" || typeof clientId !== "string" || clientId.length > 100) {
       return err(c, 400, "invalid");
     }
-    const existing = store.get(id);
-    if (!existing) return err(c, 404, "not-found");
     const v = validTrip(body?.trip);
-    if (!v) return err(c, 400, "invalid");
+    if (!v) return store.getMeta(id) ? err(c, 400, "invalid") : err(c, 404, "not-found");
+    const tripJson = JSON.stringify(v.trip);
     // An old cached client would silently drop fields it doesn't know about.
-    if (v.rawVersion < existing.schemaVersion) return err(c, 409, "client-outdated");
-    const res = store.save(id, JSON.stringify(v.trip), v.trip.schemaVersion, baseRev);
+    const res = store.save(id, tripJson, v.trip.schemaVersion, baseRev, v.rawVersion);
     if (res === "not-found") return err(c, 404, "not-found");
-    hub.publish(id, "update", { rev: res.rev, trip: v.trip, clientId });
+    if (res === "client-outdated") return err(c, 409, "client-outdated");
+    const ssePayload = `{"rev":${res.rev},"trip":${tripJson},"clientId":${JSON.stringify(clientId)}}`;
+    hub.publish(id, "update", ssePayload);
     return c.json(res);
   });
 
@@ -116,23 +118,24 @@ export function createApp({ config, store, hub, limiters }: AppDeps): Hono {
     if (rl) return rl;
     const id = c.req.param("id").toLowerCase();
     if (!UUID_V4.test(id)) return err(c, 400, "bad-id");
-    const row = store.get(id);
-    if (!row) return err(c, 404, "not-found");
+    const meta = store.getMeta(id);
+    if (!meta) return err(c, 404, "not-found");
 
     // Subscribe before opening the stream so an over-limit client gets a real 429.
-    let send: ((event: string, data: unknown) => void) | null = null;
+    let send: ((event: string, data: string | unknown) => void) | null = null;
     const off = hub.subscribe(id, clientIp(c), { send: (e, d) => send?.(e, d) });
     if (off === "limit") {
       c.header("Retry-After", "30");
       return err(c, 429, "too-many-streams");
     }
+    store.touch(id);
     const res = streamSSE(c, async (stream) => {
       // Writes resolve only as the client reads; a client that stops reading
       // would otherwise make every update pile up in server memory.
       let queuedBytes = 0;
       send = (event, data) => {
         if (stream.aborted || stream.closed) return;
-        const payload = JSON.stringify(data);
+        const payload = typeof data === "string" ? data : JSON.stringify(data);
         queuedBytes += payload.length;
         if (queuedBytes > config.sseMaxQueuedBytes) {
           off();
@@ -145,7 +148,7 @@ export function createApp({ config, store, hub, limiters }: AppDeps): Hono {
       };
       stream.onAbort(off);
       try {
-        await stream.writeSSE({ event: "hello", data: JSON.stringify({ rev: row.rev }) });
+        await stream.writeSSE({ event: "hello", data: `{"rev":${meta.rev}}` });
         while (!stream.aborted && !stream.closed) {
           await stream.sleep(config.heartbeatMs);
           if (stream.aborted || stream.closed) break;

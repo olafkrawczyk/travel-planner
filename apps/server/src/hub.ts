@@ -1,5 +1,6 @@
 export interface Subscriber {
-  send(event: string, data: unknown): void;
+  /** `data` may be a pre-serialized JSON string (preferred for fan-out) or an object. */
+  send(event: string, data: string | unknown): void;
 }
 
 interface Entry {
@@ -44,10 +45,11 @@ export class Hub {
     };
   }
 
-  publish(tripId: string, event: string, data: unknown): void {
+  publish(tripId: string, event: string, data: string | unknown): void {
     const set = this.byTrip.get(tripId);
     if (!set) return;
-    for (const { sub } of [...set]) {
+    // Direct Set iteration is safe when subscribers synchronously unsubscribe (`set.delete`).
+    for (const { sub } of set) {
       try {
         sub.send(event, data);
       } catch {

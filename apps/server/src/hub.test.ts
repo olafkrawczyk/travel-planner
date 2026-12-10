@@ -43,4 +43,22 @@ describe("Hub", () => {
     if (off !== "limit") off();
     expect(hub.subscribe("t9", "ipE", sub().s)).not.toBe("limit");
   });
+
+  it("delivers pre-serialized string payloads and handles synchronous unsubscribe during publish", () => {
+    const hub = new Hub({ perIp: 10, perTrip: 10, total: 10 });
+    const received: string[] = [];
+    let offA: (() => void) | "limit" = "limit";
+    offA = hub.subscribe("t1", "ip1", {
+      send: (_e, d) => {
+        received.push(`a:${String(d)}`);
+        if (offA !== "limit") offA();
+      },
+    });
+    hub.subscribe("t1", "ip2", { send: (_e, d) => received.push(`b:${String(d)}`) });
+
+    const payload = '{"rev":2}';
+    hub.publish("t1", "update", payload);
+    expect(received).toEqual(['a:{"rev":2}', 'b:{"rev":2}']);
+    expect(hub.size()).toBe(1);
+  });
 });
