@@ -1,11 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import type { Category, Itinerary, Place, Trip } from "@app/domain";
+import type { Category, Day, Itinerary, Place, Trip } from "@app/domain";
 import { BASE_MARKER_COLOR, dayColor, useStore } from "../store";
 import { hotelNeedsLocation } from "./StaysPanel";
 import { ErrorBoundary, CrashFallbackShell, type CrashFallbackProps } from "./ErrorBoundary";
-import { insetFitPadding, isHotelPlace, routeCoordKey } from "./mapGeometry";
+import {
+  buildPlaceDayMap, insetFitPadding, isHotelPlace, LruCache,
+  markerZIndex, mergeRouteGeometries, resolveFocusedDayId, routeCoordKey,
+} from "./mapGeometry";
 import { useIsPhone } from "../phone/layout";
 import { createLongPress } from "../phone/longPress";
 
@@ -106,22 +109,22 @@ function colorFor(place: Place, dayIndex: number): string | null {
  *  MapLibre GeoJSON feature properties) that can't consume CSS custom
  *  properties directly. Falls back to the neutral `--text-muted` token if
  *  the requested one can't be resolved. */
-function resolveCssColor(varExpr: string): string {
-  const style = getComputedStyle(document.documentElement);
+function resolveCssColor(varExpr: string, style?: CSSStyleDeclaration): string {
+  const resolved = style ?? getComputedStyle(document.documentElement);
   const name = /var\((--[\w-]+)\)/.exec(varExpr)?.[1] ?? "--text-muted";
-  return style.getPropertyValue(name).trim() || style.getPropertyValue("--text-muted").trim();
+  return resolved.getPropertyValue(name).trim() || resolved.getPropertyValue("--text-muted").trim();
 }
 
 /** Category colour + day number per place, from the latest itinerary. Base
  *  (hotel) markers are included only when `showBases` is on. */
-function markersFor(trip: Trip, itinerary: Itinerary | null, showBases: boolean) {
+function markersFor(places: Place[], itinerary: Itinerary | null, showBases: boolean) {
   const byPlace = new Map<string, { dayIndex: number; number: number; dayId: string }>();
   itinerary?.days.forEach((plan, dayIndex) => {
     plan.stops.forEach((stop, i) => {
       byPlace.set(stop.placeId, { dayIndex, number: i + 1, dayId: plan.dayId });
     });
   });
-  return trip.places
+  return places
     .filter((p) => showBases || !isHotelPlace(p)) // hidden bases: no hotel markers, routes unchanged
     .map((p) => {
     const m = byPlace.get(p.id);
@@ -187,31 +190,40 @@ function disperseOverlappingCoords(
   return result;
 }
 
-const polylineCache = new Map<string, [number, number][]>();
+const POLYLINE_CACHE_MAX = 200;
+const OSRM_FETCH_CONCURRENCY = 3;
+const polylineCache = new LruCache<string, [number, number][]>(POLYLINE_CACHE_MAX);
+
+interface MarkerMeta {
+  wrap: HTMLDivElement;
+  el: HTMLDivElement;
+  dayId: string | undefined;
+  dayIndex: number;
+  number: number | undefined;
+  isHotel: boolean;
+}
 
 /** GeoJSON line per solved day: base start → ordered stops → base end, in the
  *  day's colour. Uses road polyline if available from OSRM, otherwise clean
- *  diagram geometry. Emphasizes active day and subdues inactive days to eliminate
- *  spiderwebbing. */
+ *  diagram geometry. Focus emphasis is handled via sibling filtered MapLibre
+ *  layers so hover/day-switch never rebuilds or re-uploads route GeoJSON. */
 function routeFeatures(
-  trip: Trip,
+  places: Place[],
+  days: Day[],
   itinerary: Itinerary | null,
   hiddenDays: Set<string>,
-  activeDayId: string | null,
-  hoveredPlaceId: string | null,
   /** Road polylines keyed by `routeCoordKey` of the day's coordinates. */
   routeGeometries: Record<string, [number, number][]>,
+  style?: CSSStyleDeclaration,
 ): GeoJSON.FeatureCollection<GeoJSON.LineString> {
-  const byId = new Map(trip.places.map((p) => [p.id, p]));
+  const computedStyle = style ?? getComputedStyle(document.documentElement);
+  const byId = new Map(places.map((p) => [p.id, p]));
+  const dayById = new Map(days.map((d) => [d.id, d]));
   const features: GeoJSON.Feature<GeoJSON.LineString>[] = [];
-
-  const hoveredDayId = hoveredPlaceId
-    ? itinerary?.days.find((d) => d.stops.some((s) => s.placeId === hoveredPlaceId))?.dayId ?? null
-    : null;
 
   itinerary?.days.forEach((plan, dayIndex) => {
     if (hiddenDays.has(plan.dayId)) return;
-    const day = trip.days.find((d) => d.id === plan.dayId);
+    const day = dayById.get(plan.dayId);
     if (!day) return;
     const ids = [day.baseStartId, ...plan.stops.map((s) => s.placeId), day.baseEndId];
     const rawCoords: [number, number][] = [];
@@ -225,29 +237,15 @@ function routeFeatures(
     // sequence, otherwise direct diagram geometry.
     const coordinates = routeGeometries[routeCoordKey(rawCoords)] ?? rawCoords;
 
-    const isFocused = hoveredDayId
-      ? plan.dayId === hoveredDayId
-      : activeDayId
-        ? plan.dayId === activeDayId
-        : dayIndex === 0;
-
     features.push({
       type: "Feature",
       properties: {
         dayId: plan.dayId,
-        color: resolveCssColor(dayColor(dayIndex)),
-        isFocused: isFocused ? 1 : 0,
+        color: resolveCssColor(dayColor(dayIndex), computedStyle),
       },
       geometry: { type: "LineString", coordinates },
     });
   });
-
-  // Sort so focused route paints on top
-  features.sort(
-    (a, b) =>
-      ((a.properties?.isFocused as number) ?? 0) -
-      ((b.properties?.isFocused as number) ?? 0),
-  );
 
   return { type: "FeatureCollection", features };
 }
@@ -389,11 +387,11 @@ function MapViewInner() {
   const mapRef = useRef<maplibregl.Map | null>(null);
   const markerRef = useRef<maplibregl.Marker[]>([]);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
-  /** placeId → marker pin element, kept across renders so hover/focus (see
-   *  the highlight effect below) can toggle a class on the existing DOM
-   *  nodes instead of the marker-rebuild effect tearing them all down and
-   *  recreating them on every hover (P0 #4). */
-  const elByPlaceId = useRef<Map<string, HTMLElement>>(new Map());
+  /** placeId → marker metadata, kept across renders so active-day, visited,
+   *  and hover/focus updates mutate existing DOM nodes in place instead of
+   *  tearing down and recreating all markers. */
+  const markerMetaByPlaceId = useRef<Map<string, MarkerMeta>>(new Map());
+  const prevHoveredIdRef = useRef<string | null>(null);
   /** The custom attribution control's own element (see
    *  `createAttributionControl`), kept so the effect below can measure the
    *  map/timeline-sheet layout and push it up clear of the sheet on mobile. */
@@ -419,10 +417,23 @@ function MapViewInner() {
   const [activeDayId, setActiveDayId] = useState<string | null>(() => trip?.days[0]?.id ?? null);
   const [routeGeometries, setRouteGeometries] = useState<Record<string, [number, number][]>>({});
   const initialFitDoneRef = useRef(false);
-  /** Latest `activeDayId` for the map's one-time "load" handler, so a day
-   *  focused before the style finished loading is the one framed. */
+  const mapLoadedRef = useRef(false);
+  const lastTripIdRef = useRef<string | undefined>(trip?.id);
+  const tripPlaces = trip?.places;
+  const tripDays = trip?.days;
+  const visitedPlaceIds = trip?.visitedPlaceIds;
+  /** Latest UI state mirrored in refs so structural rebuilds and one-time
+   *  listeners stay aligned without adding high-churn dependencies. */
   const activeDayIdRef = useRef(activeDayId);
   activeDayIdRef.current = activeDayId;
+  const visitedPlaceIdsRef = useRef(visitedPlaceIds);
+  visitedPlaceIdsRef.current = visitedPlaceIds;
+  const hoveredPlaceIdRef = useRef(hoveredPlaceId);
+  hoveredPlaceIdRef.current = hoveredPlaceId;
+  const routeInputsRef = useRef({ places: tripPlaces, days: tripDays, itinerary, hiddenDays, routeGeometries });
+  routeInputsRef.current = { places: tripPlaces, days: tripDays, itinerary, hiddenDays, routeGeometries };
+  const placeDayMap = useMemo(() => buildPlaceDayMap(itinerary), [itinerary]);
+  const focusedDayId = resolveFocusedDayId(placeDayMap, hoveredPlaceId, activeDayId, itinerary);
   /** Phone (see `PHONE_QUERY`): tap on empty map does nothing, long-press
    *  adds a place, no zoom buttons, collapsed attribution. Mirrored in a ref
    *  for the map event handlers registered once at creation. */
@@ -503,25 +514,25 @@ function MapViewInner() {
     tooltip.hidden = true;
     containerRef.current.appendChild(tooltip);
     tooltipRef.current = tooltip;
-    // Route polylines: one GeoJSON source + two data-driven line layers
-    // (a wide, light "casing" underneath the coloured line, so crossing day
-    // routes stay visually separable), added once at style load; marker DOM
-    // elements always render above map layers regardless.
+    // Route polylines: one GeoJSON source + two subdued base layers + two
+    // sibling focused layers painted above them (each casing underneath its
+    // coloured line). Focus switches only update the focused layers' filter.
     map.on("load", () => {
+      const style = getComputedStyle(document.documentElement);
+      const casingColor = resolveCssColor("var(--bg-surface)", style);
       map.addSource("day-routes", {
         type: "geojson",
         data: { type: "FeatureCollection", features: [] },
       });
-      // Added before the coloured line layer so it paints underneath it.
       map.addLayer({
         id: "day-routes-casing",
         type: "line",
         source: "day-routes",
         layout: { "line-join": "round", "line-cap": "round" },
         paint: {
-          "line-color": resolveCssColor("var(--bg-surface)"),
-          "line-width": ["case", ["==", ["get", "isFocused"], 1], 7, 4],
-          "line-opacity": ["case", ["==", ["get", "isFocused"], 1], 0.8, 0.4],
+          "line-color": casingColor,
+          "line-width": 4,
+          "line-opacity": 0.4,
         },
       });
       map.addLayer({
@@ -531,8 +542,32 @@ function MapViewInner() {
         layout: { "line-join": "round", "line-cap": "round" },
         paint: {
           "line-color": ["get", "color"],
-          "line-width": ["case", ["==", ["get", "isFocused"], 1], 3.5, 2],
-          "line-opacity": ["case", ["==", ["get", "isFocused"], 1], 0.95, 0.35],
+          "line-width": 2,
+          "line-opacity": 0.35,
+        },
+      });
+      map.addLayer({
+        id: "day-routes-focused-casing",
+        type: "line",
+        source: "day-routes",
+        filter: ["==", ["get", "dayId"], ""],
+        layout: { "line-join": "round", "line-cap": "round" },
+        paint: {
+          "line-color": casingColor,
+          "line-width": 7,
+          "line-opacity": 0.8,
+        },
+      });
+      map.addLayer({
+        id: "day-routes-focused-line",
+        type: "line",
+        source: "day-routes",
+        filter: ["==", ["get", "dayId"], ""],
+        layout: { "line-join": "round", "line-cap": "round" },
+        paint: {
+          "line-color": ["get", "color"],
+          "line-width": 3.5,
+          "line-opacity": 0.95,
         },
       });
       // Frame the active day (Day 1) on first load.
@@ -543,16 +578,22 @@ function MapViewInner() {
         const coords = getDayCoordinates(currentTrip, currentItinerary, targetDayId);
         if (coords.length > 0) {
           fitDayBounds(map, coords, containerRef.current, true);
+          if (currentItinerary !== null) {
+            initialFitDoneRef.current = true;
+          }
         } else {
           map.jumpTo({ center: baseCenter(currentTrip), zoom: 12 });
         }
       }
+      mapLoadedRef.current = true;
       setMapLoaded(true);
     });
     mapRef.current = map;
     return () => {
       map.remove();
       mapRef.current = null;
+      mapLoadedRef.current = false;
+      initialFitDoneRef.current = false;
       tooltip.remove();
       tooltipRef.current = null;
     };
@@ -582,16 +623,25 @@ function MapViewInner() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ctxMenu]);
 
-  // Fit the map to the active day whenever the opened trip changes
+  // Fit the map to the active day whenever the opened trip switches after mount
   useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !trip) return;
+    const prevTripId = lastTripIdRef.current;
+    lastTripIdRef.current = trip?.id;
+    if (!trip) return;
     const targetDayId = trip.days[0]?.id ?? null;
+    if (!mapLoadedRef.current || prevTripId === trip.id) {
+      if (prevTripId !== trip.id) setActiveDayId(targetDayId);
+      return;
+    }
+    const map = mapRef.current;
+    if (!map) return;
     setActiveDayId(targetDayId);
     const coords = getDayCoordinates(trip, itinerary, targetDayId);
     if (coords.length > 0) {
+      initialFitDoneRef.current = itinerary !== null;
       fitDayBounds(map, coords, containerRef.current, true);
     } else {
+      initialFitDoneRef.current = false;
       map.jumpTo({ center: baseCenter(trip), zoom: 12 });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -620,15 +670,29 @@ function MapViewInner() {
     const GAP = 10;
     /** Desktop/tablet timeline sheet, or the phone trip sheet/side panel. */
     const SHEET_SELECTOR = ".timeline-pane, .phone-sheet";
+    let sheetEl = document.querySelector<HTMLElement>(SHEET_SELECTOR);
+    const findBottomRightCtrl = (): HTMLElement | null => {
+      const ctrls = containerEl.querySelectorAll<HTMLElement>(
+        ".maplibregl-ctrl-bottom-right > .maplibregl-ctrl",
+      );
+      return ctrls.length > 0 ? ctrls[ctrls.length - 1]! : null;
+    };
+    let bottomRightCtrl = findBottomRightCtrl();
+
     const updateOffset = () => {
       const attributionEl = attributionElRef.current;
       if (!attributionEl) return;
+      if (!sheetEl || !sheetEl.isConnected) {
+        sheetEl = document.querySelector<HTMLElement>(SHEET_SELECTOR);
+      }
+      if (!bottomRightCtrl || !bottomRightCtrl.isConnected) {
+        bottomRightCtrl = findBottomRightCtrl();
+      }
       const mapRect = containerEl.getBoundingClientRect();
-      const sheet = document.querySelector<HTMLElement>(SHEET_SELECTOR);
       let coverage = 0;
       let leftCoverage = 0;
-      if (sheet) {
-        const sheetRect = sheet.getBoundingClientRect();
+      if (sheetEl) {
+        const sheetRect = sheetEl.getBoundingClientRect();
         const horizontalOverlap =
           Math.min(mapRect.right, sheetRect.right) - Math.max(mapRect.left, sheetRect.left);
         // Landscape phone: a full-height side panel over the map's left edge
@@ -645,25 +709,31 @@ function MapViewInner() {
       // Same lift for the zoom/compass stack (bottom-right) so it isn't
       // hidden under the sheet — matters on tablets, where the buttons are
       // used rather than pinch-zoom.
-      containerEl
-        .querySelectorAll<HTMLElement>(".maplibregl-ctrl-bottom-right > .maplibregl-ctrl")
-        .forEach((el, i, all) => {
-          if (i === all.length - 1) el.style.marginBottom = `${coverage + GAP}px`;
-        });
+      if (bottomRightCtrl) {
+        bottomRightCtrl.style.marginBottom = `${coverage + GAP}px`;
+      }
+    };
+    let rafId: number | null = null;
+    const scheduleUpdate = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        updateOffset();
+      });
     };
     updateOffset();
-    window.addEventListener("resize", updateOffset);
+    window.addEventListener("resize", scheduleUpdate);
     // The sheet is user-draggable (`--sheet-height`), which changes its
     // rendered box size without necessarily firing a window resize —
     // ResizeObserver catches that regardless of what caused it.
     let sheetObserver: ResizeObserver | null = null;
-    const sheetEl = document.querySelector<HTMLElement>(SHEET_SELECTOR);
     if (sheetEl && typeof ResizeObserver !== "undefined") {
-      sheetObserver = new ResizeObserver(updateOffset);
+      sheetObserver = new ResizeObserver(scheduleUpdate);
       sheetObserver.observe(sheetEl);
     }
     return () => {
-      window.removeEventListener("resize", updateOffset);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      window.removeEventListener("resize", scheduleUpdate);
       sheetObserver?.disconnect();
     };
   }, [mapLoaded]);
@@ -682,17 +752,19 @@ function MapViewInner() {
     }
   }, [trip, itinerary, mapLoaded, activeDayId]);
 
-  // Fetch real road polylines from OSRM for each day's route when itinerary/trip changes.
+  // Fetch real road polylines from OSRM for each day's route when places/days/itinerary change.
   useEffect(() => {
-    if (!trip || !itinerary) return;
-    let cancelled = false;
+    if (!tripPlaces || !tripDays || !itinerary) return;
 
-    const byId = new Map(trip.places.map((p) => [p.id, p]));
-    const toFetch: Array<{ dayId: string; coords: [number, number][] }> = [];
+    const byId = new Map(tripPlaces.map((p) => [p.id, p]));
+    const dayById = new Map(tripDays.map((d) => [d.id, d]));
+    const cacheHits: Array<[string, [number, number][]]> = [];
+    const uncached: Array<{ cacheKey: string; coords: [number, number][] }> = [];
+    const seenUncached = new Set<string>();
 
     for (const plan of itinerary.days) {
       if (hiddenDays.has(plan.dayId)) continue;
-      const day = trip.days.find((d) => d.id === plan.dayId);
+      const day = dayById.get(plan.dayId);
       if (!day) continue;
       const ids = [day.baseStartId, ...plan.stops.map((s) => s.placeId), day.baseEndId];
       const coords: [number, number][] = [];
@@ -700,68 +772,118 @@ function MapViewInner() {
         const p = byId.get(id);
         if (p) coords.push([p.lng, p.lat]);
       }
-      if (coords.length >= 2) {
-        toFetch.push({ dayId: plan.dayId, coords });
+      if (coords.length < 2) continue;
+
+      const cacheKey = routeCoordKey(coords);
+      const cached = polylineCache.get(cacheKey);
+      if (cached !== undefined) {
+        cacheHits.push([cacheKey, cached]);
+      } else if (!seenUncached.has(cacheKey)) {
+        seenUncached.add(cacheKey);
+        uncached.push({ cacheKey, coords });
       }
     }
 
-    const fetchAll = async () => {
-      for (const { coords } of toFetch) {
-        if (cancelled) return;
-        const cacheKey = routeCoordKey(coords);
-        if (polylineCache.has(cacheKey)) {
-          const cached = polylineCache.get(cacheKey)!;
-          setRouteGeometries((prev) => (prev[cacheKey] === cached ? prev : { ...prev, [cacheKey]: cached }));
-          continue;
-        }
+    if (cacheHits.length > 0) {
+      setRouteGeometries((prev) => mergeRouteGeometries(prev, cacheHits));
+    }
+    if (uncached.length === 0) return;
 
+    const controller = new AbortController();
+    let cancelled = false;
+    const fetched: Array<[string, [number, number][]]> = [];
+    let nextIndex = 0;
+
+    const worker = async () => {
+      while (!cancelled) {
+        const idx = nextIndex++;
+        if (idx >= uncached.length) return;
+        const { cacheKey, coords } = uncached[idx]!;
         try {
           const coordStr = coords.map(([lng, lat]) => `${lng},${lat}`).join(";");
           const url = `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson`;
-          const res = await fetch(url);
+          const res = await fetch(url, { signal: controller.signal });
           if (res.ok) {
             const data = await res.json();
             if (data.code === "Ok" && data.routes?.[0]?.geometry?.coordinates) {
               const polyline = data.routes[0].geometry.coordinates as [number, number][];
               polylineCache.set(cacheKey, polyline);
               if (!cancelled) {
-                setRouteGeometries((prev) => ({ ...prev, [cacheKey]: polyline }));
+                fetched.push([cacheKey, polyline]);
               }
             }
           }
-        } catch {
+        } catch (err) {
+          if (cancelled || (err instanceof Error && err.name === "AbortError")) return;
           // Gracefully fall back to diagram geometry on offline / failure
         }
       }
     };
 
-    void fetchAll();
+    const poolSize = Math.min(OSRM_FETCH_CONCURRENCY, uncached.length);
+    void Promise.all(Array.from({ length: poolSize }, () => worker())).then(() => {
+      if (cancelled || fetched.length === 0) return;
+      setRouteGeometries((prev) => mergeRouteGeometries(prev, fetched));
+    });
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [trip, itinerary, hiddenDays]);
+  }, [tripPlaces, tripDays, itinerary, hiddenDays]);
 
-  // Update the route polylines whenever itinerary, trip, active day, or polylines change
+  // Upload route GeoJSON only when route geometry or visibility actually changes
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapLoaded || !trip) return;
-    const refresh = () => {
+    if (!map || !mapLoaded || !tripPlaces || !tripDays) return;
+    const source = map.getSource("day-routes");
+    if (source && "setData" in source) {
+      (source as maplibregl.GeoJSONSource).setData(
+        routeFeatures(tripPlaces, tripDays, itinerary, hiddenDays, routeGeometries),
+      );
+    }
+  }, [tripPlaces, tripDays, itinerary, hiddenDays, routeGeometries, mapLoaded]);
+
+  // Highlight the focused day by updating only the sibling layers' filter
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded) return;
+    const filter: maplibregl.FilterSpecification = ["==", ["get", "dayId"], focusedDayId ?? ""];
+    if (map.getLayer("day-routes-focused-casing")) {
+      map.setFilter("day-routes-focused-casing", filter);
+    }
+    if (map.getLayer("day-routes-focused-line")) {
+      map.setFilter("day-routes-focused-line", filter);
+    }
+  }, [focusedDayId, mapLoaded]);
+
+  // Refresh casing and day colours when system colour scheme toggles
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded) return;
+    const onSchemeChange = () => {
+      const style = getComputedStyle(document.documentElement);
+      const casingColor = resolveCssColor("var(--bg-surface)", style);
+      if (map.getLayer("day-routes-casing")) {
+        map.setPaintProperty("day-routes-casing", "line-color", casingColor);
+      }
+      if (map.getLayer("day-routes-focused-casing")) {
+        map.setPaintProperty("day-routes-focused-casing", "line-color", casingColor);
+      }
+      const { places, days, itinerary: curItinerary, hiddenDays: curHidden, routeGeometries: curGeoms } =
+        routeInputsRef.current;
+      if (!places || !days) return;
       const source = map.getSource("day-routes");
       if (source && "setData" in source) {
         (source as maplibregl.GeoJSONSource).setData(
-          routeFeatures(trip, itinerary, hiddenDays, activeDayId, hoveredPlaceId, routeGeometries),
+          routeFeatures(places, days, curItinerary, curHidden, curGeoms, style),
         );
       }
-      if (map.getLayer("day-routes-casing")) {
-        map.setPaintProperty("day-routes-casing", "line-color", resolveCssColor("var(--bg-surface)"));
-      }
     };
-    refresh();
     const scheme = window.matchMedia("(prefers-color-scheme: dark)");
-    scheme.addEventListener("change", refresh);
-    return () => scheme.removeEventListener("change", refresh);
-  }, [trip, itinerary, hiddenDays, activeDayId, hoveredPlaceId, routeGeometries, mapLoaded]);
+    scheme.addEventListener("change", onSchemeChange);
+    return () => scheme.removeEventListener("change", onSchemeChange);
+  }, [mapLoaded]);
 
   // Focus (fit bounds over) a day's route when its card is clicked in the timeline.
   useEffect(() => {
@@ -787,20 +909,22 @@ function MapViewInner() {
   // Build markers: dispersed co-located coordinates, priority z-index for active day, no emoji
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !trip) return;
+    if (!map || !tripPlaces) return;
     // A rebuild orphans the hovered element; start from a hidden tooltip.
     if (tooltipRef.current) tooltipRef.current.hidden = true;
     for (const m of markerRef.current) m.remove();
-    elByPlaceId.current.clear();
+    markerMetaByPlaceId.current.clear();
 
-    const filtered = markersFor(trip, itinerary, showBases)
+    const filtered = markersFor(tripPlaces, itinerary, showBases)
       .filter(({ dayId }) => !dayId || !hiddenDays.has(dayId));
     const dispersedCoords = disperseOverlappingCoords(filtered);
+    const currentActiveDayId = activeDayIdRef.current;
+    const visitedSet = new Set(visitedPlaceIdsRef.current ?? []);
 
     markerRef.current = filtered.map(({ place, dayIndex, dayId, number, color }) => {
       const isHotel = isHotelPlace(place);
       const needsLocation = isHotel && hotelNeedsLocation(place);
-      const isActiveDay = dayId ? dayId === activeDayId : false;
+      const isActiveDay = dayId ? dayId === currentActiveDayId : false;
 
       const el = document.createElement("div");
       el.className =
@@ -809,7 +933,7 @@ function MapViewInner() {
         (!isHotel && dayIndex < 0 ? " unscheduled" : "") +
         (!isActiveDay && dayIndex >= 0 ? " inactive-day" : "") +
         (needsLocation ? " needs-location" : "") +
-        (!isHotel && trip.visitedPlaceIds.includes(place.id) ? " marker-visited" : "");
+        (!isHotel && visitedSet.has(place.id) ? " marker-visited" : "");
 
       if (color) el.style.background = color;
       if (!isHotel && dayIndex >= 0 && color) {
@@ -848,8 +972,7 @@ function MapViewInner() {
         tooltip.textContent = isHotel
           ? `Hotel · ${place.name}${needsLocation ? " — needs a location" : ""}`
           : place.name + (dayIndex >= 0 ? ` (day ${dayIndex + 1})` : " (unscheduled)");
-        tooltip.style.left = `${pt.x}px`;
-        tooltip.style.top = `${pt.y}px`;
+        tooltip.style.transform = `translate(${pt.x}px, ${pt.y}px) translate(-50%, calc(-100% - 14px))`;
         tooltip.hidden = false;
       };
       const hideTooltip = () => {
@@ -884,9 +1007,7 @@ function MapViewInner() {
 
       const wrap = document.createElement("div");
       wrap.className = "map-marker-wrap";
-      // Priority z-index: active day markers render above inactive days
-      const baseZ = isActiveDay ? 500 : dayIndex >= 0 ? 100 : 10;
-      wrap.style.zIndex = String(baseZ + (number ?? 0) * 10);
+      wrap.style.zIndex = String(markerZIndex(isActiveDay, dayIndex, number));
       wrap.appendChild(el);
 
       if (isHotel && needsLocation) {
@@ -897,22 +1018,44 @@ function MapViewInner() {
         wrap.appendChild(badge);
       }
 
-      elByPlaceId.current.set(place.id, el);
+      markerMetaByPlaceId.current.set(place.id, { wrap, el, dayId, dayIndex, number, isHotel });
       return new maplibregl.Marker({ element: wrap })
         .setLngLat([mX, mY])
         .addTo(map);
     });
 
-    const currentHover = useStore.getState().hoveredPlaceId;
-    if (currentHover) elByPlaceId.current.get(currentHover)?.classList.add("hovered");
-  }, [trip, itinerary, hiddenDays, showBases, activeDayId, setHovered, openPlaceEditor]);
+    const currentHover = hoveredPlaceIdRef.current;
+    if (currentHover) markerMetaByPlaceId.current.get(currentHover)?.el.classList.add("hovered");
+    prevHoveredIdRef.current = currentHover;
+  }, [tripPlaces, itinerary, hiddenDays, showBases, setHovered, openPlaceEditor]);
 
-  // Hover/focus cross-highlight (P0 #4): toggle a class on the marker
-  // elements the effect above already built, rather than rebuilding them.
+  // Update active-day opacity and stacking order in place without rebuilding markers
   useEffect(() => {
-    for (const [placeId, el] of elByPlaceId.current) {
-      el.classList.toggle("hovered", placeId === hoveredPlaceId);
+    for (const meta of markerMetaByPlaceId.current.values()) {
+      const isActiveDay = meta.dayId ? meta.dayId === activeDayId : false;
+      meta.el.classList.toggle("inactive-day", !isActiveDay && meta.dayIndex >= 0);
+      meta.wrap.style.zIndex = String(markerZIndex(isActiveDay, meta.dayIndex, meta.number));
     }
+  }, [activeDayId]);
+
+  // Toggle visited marker styling in place without rebuilding markers
+  useEffect(() => {
+    const visitedSet = new Set(visitedPlaceIds ?? []);
+    for (const [placeId, meta] of markerMetaByPlaceId.current) {
+      meta.el.classList.toggle("marker-visited", !meta.isHotel && visitedSet.has(placeId));
+    }
+  }, [visitedPlaceIds]);
+
+  // Hover/focus cross-highlight (P0 #4): O(1) toggle on at most 2 DOM nodes.
+  useEffect(() => {
+    const prev = prevHoveredIdRef.current;
+    if (prev && prev !== hoveredPlaceId) {
+      markerMetaByPlaceId.current.get(prev)?.el.classList.remove("hovered");
+    }
+    if (hoveredPlaceId) {
+      markerMetaByPlaceId.current.get(hoveredPlaceId)?.el.classList.add("hovered");
+    }
+    prevHoveredIdRef.current = hoveredPlaceId;
   }, [hoveredPlaceId]);
 
   return (
@@ -946,13 +1089,17 @@ function MapViewInner() {
   );
 }
 
+function renderMapCrashFallback(props: CrashFallbackProps) {
+  return <MapCrashFallback {...props} />;
+}
+
 /** Public export: `MapViewInner` wrapped in its own error boundary — see
  *  `MapCrashFallback`'s doc comment above for why the map gets one separate
  *  from the app-wide boundary in App.tsx. */
-export function MapView() {
+export const MapView = memo(function MapView() {
   return (
-    <ErrorBoundary fallback={(props) => <MapCrashFallback {...props} />}>
+    <ErrorBoundary fallback={renderMapCrashFallback}>
       <MapViewInner />
     </ErrorBoundary>
   );
-}
+});

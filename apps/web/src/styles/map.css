@@ -300,7 +300,9 @@
 }
 .marker-tooltip {
   position: absolute;
-  transform: translate(-50%, calc(-100% - 14px));
+  top: 0;
+  left: 0;
+  will-change: transform;
   background: var(--bg-surface);
   color: var(--text);
   border: 1px solid var(--border-strong);
