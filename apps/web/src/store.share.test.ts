@@ -255,6 +255,14 @@ describe("openSharedLink", () => {
     expect(useStore.getState().toast).toBe("A newer version of the app is available — reload to keep syncing");
     expect(repo.trips.size).toBe(0);
   });
+
+  it("openSharedLink imports via repo.put directly without redundant importJson round-trip", async () => {
+    const importSpy = vi.spyOn(repo, "importJson");
+    h.api.get.mockResolvedValueOnce({ trip: makeTrip("Direct"), rev: 2 });
+    await useStore.getState().openSharedLink(SHARE);
+    expect(importSpy).not.toHaveBeenCalled();
+    expect(useStore.getState().currentTrip?.name).toBe("Direct");
+  });
 });
 
 describe("sync lifecycle", () => {
@@ -438,17 +446,14 @@ describe("sync lifecycle", () => {
 
   it("a solve in flight when a remote update lands is superseded by a solve of the remote trip", async () => {
     let finish!: (it: unknown) => void;
-    h.solve.mockImplementationOnce((...args: unknown[]) => {
-      const onDone = args[3] as (it: unknown) => void;
-      finish = onDone;
-      return new Promise(() => {});
-    });
+    h.solve.mockImplementationOnce(() => new Promise((r) => { finish = r; }));
     const trip = makeTrip("Mine");
     await seed(trip, true);
     await useStore.getState().openTrip(trip.id); // starts the (held) solve
     h.solve.mockClear();
     await lastSync().deps.onRemoteTrip({ ...trip, name: "Theirs" }, 2);
     finish({ days: [], unscheduled: [], stats: { totalTravelMin: 0, totalWaitMin: 0, score: 0 } });
+    await Promise.resolve();
     const s = useStore.getState();
     expect(h.solve).toHaveBeenCalledTimes(1);
     expect((h.solve.mock.calls[0]?.[0] as Trip).name).toBe("Theirs");

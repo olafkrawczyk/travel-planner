@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { produce } from "immer";
-import { parseTrip, type Place, type Trip } from "@app/domain";
+import { TripSchema, parseTrip, type Place, type Trip } from "@app/domain";
 import { multiHotelSampleTrip } from "./tripFactory";
 import { tokyoHakoneSample } from "./samples/tokyo-hakone";
 import { isVisited, onlyVisitedChanged } from "./visited";
@@ -89,6 +89,37 @@ describe("visited", () => {
       const remote = remoteOf(local, local.visitedPlaceIds, local.updatedAt);
       expect(JSON.stringify(local)).not.toBe(JSON.stringify(remote));
       expect(onlyVisitedChanged(local, remote)).toBe(false);
+    });
+
+    it("skips TripSchema.safeParse on Immer reference fast-path and early-exit paths", () => {
+      const a = tokyoHakoneTrip();
+      const toggled = produce(a, (d) => {
+        d.visitedPlaceIds.push(d.places[0]!.id);
+        d.updatedAt = "2030-01-01T00:00:00.000Z";
+      });
+      const local = locallyEdited();
+      const remote = remoteOf(local, [local.places[0]!.id]);
+      const spy = vi.spyOn(TripSchema, "safeParse");
+      try {
+        expect(onlyVisitedChanged(a, a)).toBe(false);
+        expect(onlyVisitedChanged(a, { ...a })).toBe(false);
+        expect(onlyVisitedChanged(a, toggled)).toBe(true);
+        // Raw structural equality between local and parsed remote also skips Zod.
+        expect(onlyVisitedChanged(local, remote)).toBe(true);
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("falls back to Zod normalization when raw trips differ only in schema defaults", () => {
+      const local = tokyoHakoneTrip();
+      const withLegacyEnd = produce(local, (d) => {
+        d.days[0]!.end = "24:00";
+      });
+      const remote = remoteOf(withLegacyEnd, [local.places[0]!.id]);
+      expect(remote.days[0]!.end).toBe("23:59");
+      expect(onlyVisitedChanged(withLegacyEnd, remote)).toBe(true);
     });
   });
 });

@@ -40,4 +40,33 @@ describe("share api", () => {
   it("eventsUrl points at the trip's SSE endpoint", () => {
     expect(createShareApi("/api").eventsUrl(ID)).toBe(`/api/trips/${ID}/events`);
   });
+
+  it("exists checks 200/404 without parsing JSON body and cancels the response stream", async () => {
+    const jsonSpy = vi.fn(async () => ({}));
+    const cancelSpy = vi.fn(async () => {});
+    const okFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: jsonSpy,
+      body: { cancel: cancelSpy },
+    }));
+    const okApi = createShareApi("/api", okFetch as unknown as typeof fetch);
+    expect(await okApi.exists!(ID)).toBe(true);
+    expect(jsonSpy).not.toHaveBeenCalled();
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+    const notFoundApi = createShareApi("/api", respond(404, { code: "not-found" }) as unknown as typeof fetch);
+    expect(await notFoundApi.exists!(ID)).toBe(false);
+
+    const errApi = createShareApi("/api", respond(502, {}) as unknown as typeof fetch);
+    await expect(errApi.exists!(ID)).rejects.toBeInstanceOf(ApiError);
+
+    const netApi = createShareApi(
+      "/api",
+      vi.fn(async () => {
+        throw new TypeError("offline");
+      }) as unknown as typeof fetch,
+    );
+    await expect(netApi.exists!(ID)).rejects.toBeInstanceOf(NetworkError);
+  });
 });

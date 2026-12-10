@@ -1173,13 +1173,23 @@ function resetForTrip(trip: ReturnType<typeof tokyoHakone>, extra: Partial<Retur
     ...extra,
   });
 }
-type DoneCb = (it: Itinerary) => void;
-/** Make the next N solverClient[method] calls capture their onDone instead of hanging silently. */
+/** Make the next N solverClient[method] calls resolve via a controllable promise. */
 function captureCalls(method: "solve" | "resolve") {
-  const calls: { args: unknown[]; onDone: DoneCb }[] = [];
+  const calls: { args: unknown[]; onDone: (it: Itinerary) => Promise<void> }[] = [];
   vi.mocked(solverClient[method]).mockImplementation(((...args: unknown[]) => {
-    calls.push({ args, onDone: args[args.length - 1] as DoneCb });
-    return new Promise(() => {});
+    let resolve!: (it: Itinerary) => void;
+    const p = new Promise<Itinerary>((r) => {
+      resolve = r;
+    });
+    calls.push({
+      args,
+      onDone: async (it: Itinerary) => {
+        resolve(it);
+        await Promise.resolve();
+        await Promise.resolve();
+      },
+    });
+    return p;
   }) as never);
   return calls;
 }
@@ -1336,7 +1346,7 @@ describe("bug #3: every toast write is queued, including identical repeats", () 
 describe("bug #4: live edits arriving while a solve is in flight are queued, not lost", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("two drags back to back: the second resolves against the first's result", () => {
+  it("two drags back to back: the second resolves against the first's result", async () => {
     const resolves = captureCalls("resolve");
     const trip = tokyoHakone();
     const [a, b] = nonHotels(trip);
@@ -1352,7 +1362,7 @@ describe("bug #4: live edits arriving while a solve is in flight are queued, not
     expect(useStore.getState().solving).toBe(true);
 
     const first = itin(1);
-    resolves[0]!.onDone(first);
+    await resolves[0]!.onDone(first);
     expect(useStore.getState().itinerary).toBe(first);
     expect(resolves).toHaveLength(2);
     expect(resolves[1]!.args[1]).toBe(first); // based on the first drag's result
@@ -1363,12 +1373,12 @@ describe("bug #4: live edits arriving while a solve is in flight are queued, not
     expect(useStore.getState().solving).toBe(true);
 
     const second = itin(2);
-    resolves[1]!.onDone(second);
+    await resolves[1]!.onDone(second);
     expect(useStore.getState().itinerary).toBe(second);
     expect(useStore.getState().solving).toBe(false);
   });
 
-  it("undo drops queued live edits (they belong to the state being left)", () => {
+  it("undo drops queued live edits (they belong to the state being left)", async () => {
     const resolves = captureCalls("resolve");
     const trip = tokyoHakone();
     const [a, b] = nonHotels(trip);
@@ -1376,7 +1386,7 @@ describe("bug #4: live edits arriving while a solve is in flight are queued, not
     useStore.getState().mutateTrip(() => {}, { type: "dragToDay", placeId: a!.id, dayId: trip.days[1]!.id });
     useStore.getState().mutateTrip(() => {}, { type: "dragToDay", placeId: b!.id, dayId: trip.days[0]!.id });
     useStore.getState().undo();
-    resolves[0]!.onDone(itin(1)); // superseded — ignored
+    await resolves[0]!.onDone(itin(1)); // superseded — ignored
     expect(resolves).toHaveLength(1);
   });
 });
@@ -1406,9 +1416,10 @@ describe("bug #5: estimate solve + OSRM re-solve", () => {
     }) as never;
 
     useStore.getState().regenerate();
-    expect(solves).toHaveLength(1);
+    expect(useStore.getState().solving).toBe(true);
+    await vi.waitFor(() => expect(solves).toHaveLength(1));
     const estimate = itin(1);
-    solves[0]!.onDone(estimate);
+    await solves[0]!.onDone(estimate);
     expect(useStore.getState().itinerary).toBe(estimate);
     expect(useStore.getState().solving).toBe(true); // API re-solve still pending
     expect(solverClient.evaluateBaseSuggestions).not.toHaveBeenCalled();
@@ -1417,21 +1428,169 @@ describe("bug #5: estimate solve + OSRM re-solve", () => {
     await vi.waitFor(() => expect(solves).toHaveLength(2));
     expect(useStore.getState().solving).toBe(true);
     const final = itin(2);
-    solves[1]!.onDone(final);
+    await solves[1]!.onDone(final);
     expect(useStore.getState().itinerary).toBe(final);
     expect(useStore.getState().solving).toBe(false);
-    expect(solverClient.evaluateBaseSuggestions).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(solverClient.evaluateBaseSuggestions).toHaveBeenCalledTimes(1));
     expect(vi.mocked(solverClient.evaluateBaseSuggestions).mock.calls[0]![2]).toBe(final);
   });
 
-  it("with the API disabled, the estimate is final: solving clears and suggestions run once", () => {
+  it("with the API disabled, the estimate is final: solving clears and suggestions run once", async () => {
     const solves = captureCalls("solve");
     const trip = tokyoHakone();
     resetForTrip(trip, { itinerary: null });
     useStore.getState().regenerate();
-    solves[0]!.onDone(itin(1));
+    await solves[0]!.onDone(itin(1));
     expect(useStore.getState().solving).toBe(false);
-    expect(solverClient.evaluateBaseSuggestions).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(solverClient.evaluateBaseSuggestions).toHaveBeenCalledTimes(1));
+  });
+
+  it("reuses cached OSRM matrix in memory for full solves and incremental drags, and pre-checks IDB on memory miss", async () => {
+    const solves = captureCalls("solve");
+    const resolves = captureCalls("resolve");
+    const tripA = tokyoHakone();
+    const tripB = emptyTrip("Trip B", dateRange("2026-06-01", "2026-06-02"));
+    const fetchMock = vi.fn(async () => {
+      const n = useStore.getState().currentTrip!.places.length;
+      return new Response(
+        JSON.stringify({ code: "Ok", durations: Array.from({ length: n }, () => Array.from({ length: n }, () => 120)) }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    globalThis.fetch = fetchMock as never;
+
+    // Warm memory + IDB cache for tripA using a fresh baseUrl.
+    resetForTrip(tripA, { itinerary: null });
+    useStore.setState((s) => ({ flags: { ...s.flags, osrmBaseUrl: "https://osrm-cache-test.example" } }));
+    useStore.getState().regenerate();
+    await vi.waitFor(() => expect(solves).toHaveLength(2));
+    await solves[1]!.onDone(itin(10));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 1. In-memory cache hit: single synchronous solve with apiMatrix, no second fetch.
+    useStore.getState().regenerate();
+    expect(solves).toHaveLength(3);
+    expect((solves[2]!.args[1] as { apiMatrix?: number[][]; apiProfile?: string }).apiMatrix).toBeDefined();
+    expect((solves[2]!.args[1] as { apiProfile?: string }).apiProfile).toBe("foot");
+    await solves[2]!.onDone(itin(11));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 2. Incremental resolve (dragToDay) also receives cached apiMatrix + apiProfile.
+    const place = nonHotels(tripA)[0]!;
+    useStore.getState().mutateTrip(() => {}, { type: "dragToDay", placeId: place.id, dayId: tripA.days[1]!.id });
+    expect(resolves).toHaveLength(1);
+    expect((resolves[0]!.args[3] as { apiMatrix?: number[][]; apiProfile?: string }).apiMatrix).toBeDefined();
+    expect((resolves[0]!.args[3] as { apiProfile?: string }).apiProfile).toBe("foot");
+    await resolves[0]!.onDone(itin(12));
+
+    // 3. Evict in-memory lastMatrix by solving tripB, then return to tripA -> IDB pre-check hits
+    // and launches ONE OSRM solve directly (no heuristic solve, no network fetch).
+    resetForTrip(tripB, { itinerary: null });
+    useStore.getState().regenerate();
+    await vi.waitFor(() => expect(solves).toHaveLength(5));
+    await solves[4]!.onDone(itin(13));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    resetForTrip(tripA, { itinerary: null });
+    useStore.getState().regenerate();
+    await vi.waitFor(() => expect(solves).toHaveLength(6));
+    expect((solves[5]!.args[1] as { apiMatrix?: number[][] }).apiMatrix).toBeDefined();
+    await solves[5]!.onDone(itin(14));
+    expect(solves).toHaveLength(6); // no second follow-up solve
+    expect(fetchMock).toHaveBeenCalledTimes(2); // served from IDB cache
+  });
+
+  it("debounces evaluateBaseSuggestions and cancels when a new edit lands within 200ms", async () => {
+    vi.useFakeTimers();
+    try {
+      const solves = captureCalls("solve");
+      const trip = tokyoHakone();
+      resetForTrip(trip, { itinerary: null });
+      useStore.getState().regenerate();
+      await solves[0]!.onDone(itin(1));
+      expect(solverClient.evaluateBaseSuggestions).not.toHaveBeenCalled();
+
+      // A rapid edit within the 200ms debounce window cancels the pending shadow solve.
+      useStore.getState().mutateTrip((d) => {
+        d.name = "Quick edit";
+      });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(solverClient.evaluateBaseSuggestions).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("performance optimizations: coalesced persist & shared OverpassClient", () => {
+  const origFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  it("coalesces rapid queued persist writes for the same trip while persisting the latest edit", async () => {
+    const trip = tokyoHakone();
+    const savedNames: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => (releaseFirst = r));
+    const put = vi.fn(async (t: { id: string; name: string }) => {
+      if (savedNames.length === 0) await firstGate;
+      savedNames.push(t.name);
+      return { rev: savedNames.length, conflict: false };
+    });
+    resetForTrip(trip, {
+      repo: { ...new LocalRepository(), put } as unknown as ReturnType<typeof useStore.getState>["repo"],
+    });
+
+    useStore.getState().mutateTrip((d) => { d.name = "Edit 1"; });
+    await Promise.resolve(); // let Edit 1 enter repo.put and block on firstGate
+    useStore.getState().mutateTrip((d) => { d.name = "Edit 2"; });
+    useStore.getState().mutateTrip((d) => { d.name = "Edit 3"; });
+    useStore.getState().mutateTrip((d) => { d.name = "Edit 4"; });
+    releaseFirst();
+
+    await vi.waitFor(() => expect(savedNames).toEqual(["Edit 1", "Edit 4"]));
+    expect(put).toHaveBeenCalledTimes(2);
+  });
+
+  it("reuses OverpassClient cache per baseUrl across repeated addPlace calls", async () => {
+    const trip = tokyoHakone();
+    resetForTrip(trip);
+    useStore.setState((s) => ({
+      flags: { ...s.flags, overpassBaseUrl: "https://overpass-cache-test.example", autoFetchOpeningHours: true },
+    }));
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ elements: [{ tags: { opening_hours: "Mo-Su 09:00-17:00" } }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    globalThis.fetch = fetchMock as never;
+
+    useStore.getState().addPlace({
+      id: "p_ov_1",
+      name: "Museum A",
+      lat: 35.68,
+      lng: 139.76,
+      category: "museum",
+      dwellMin: 60,
+      priority: 2,
+      osmId: "N/987654321",
+    });
+    await vi.waitFor(() => expect(useStore.getState().currentTrip?.places.find((p) => p.id === "p_ov_1")?.openingHours).toBeDefined());
+
+    useStore.getState().addPlace({
+      id: "p_ov_2",
+      name: "Museum B",
+      lat: 35.68,
+      lng: 139.76,
+      category: "museum",
+      dwellMin: 60,
+      priority: 2,
+      osmId: "N/987654321",
+    });
+    await vi.waitFor(() => expect(useStore.getState().currentTrip?.places.find((p) => p.id === "p_ov_2")?.openingHours).toBeDefined());
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1451,7 +1610,7 @@ describe("bug #6: deleting the open trip resets like closeTrip", () => {
     expect(s.future).toEqual([]);
     expect(s.solving).toBe(false);
     expect(s.suggestedBases).toEqual([]);
-    solves[0]!.onDone(itin(1)); // stale solve landing must not resurrect an itinerary
+    await solves[0]!.onDone(itin(1)); // stale solve landing must not resurrect an itinerary
     s = useStore.getState();
     expect(s.itinerary).toBeNull();
   });

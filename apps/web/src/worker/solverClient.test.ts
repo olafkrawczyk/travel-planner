@@ -111,6 +111,19 @@ describe("solverClient.solve (real Comlink round trip via a fake worker)", () =>
       expect(closeSpy).toHaveBeenCalled();
     });
   });
+
+  it("works when onDone is omitted (consuming returned Promise directly and closing only the progress port)", async () => {
+    const progressCalls: Itinerary[] = [];
+    const result = await solverClientModule.solverClient.solve(
+      {} as never,
+      {},
+      (it) => progressCalls.push(it),
+    );
+    expect(result).toEqual(sampleItinerary);
+    await vi.waitFor(() => {
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+    });
+  });
 });
 
 describe("release-sequencing bookkeeping (the actual fix)", () => {
@@ -398,5 +411,20 @@ describe("callback identity safety (portsByCallbackProxy collision guard)", () =
     const call2 = proxyCallbacks(sharedProgress, sharedDone);
     expect(call1.progress).not.toBe(call2.progress);
     expect(call1.done).not.toBe(call2.done);
+  });
+
+  it("suppresses late onProgress messages once the call is marked settled", () => {
+    const { freshCallback, instrumentDone } = solverClientModule.__testing;
+    const state = { settled: false };
+    const seen: Itinerary[] = [];
+    const progress = freshCallback((it) => seen.push(it), state);
+    const { proxied: done } = instrumentDone(() => {}, state);
+
+    progress(sampleItinerary);
+    expect(seen).toHaveLength(1);
+    done!(sampleItinerary);
+    expect(state.settled).toBe(true);
+    progress(sampleItinerary);
+    expect(seen).toHaveLength(1);
   });
 });

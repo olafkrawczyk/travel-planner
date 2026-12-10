@@ -381,4 +381,87 @@ describe("TripSync reconnect and errors", () => {
     expect(t.api.save).not.toHaveBeenCalled();
     expect(t.es().closed).toBe(true);
   });
+
+  it("onUpdate skips JSON.parse when local edits are pending or client is outdated", async () => {
+    const t = setup();
+    t.sync.start(LOCAL, SHARE);
+    await tick();
+    t.sync.localSaved(trip("mine"));
+    const parseSpy = vi.spyOn(JSON, "parse");
+    try {
+      t.es().emit("update", { rev: 2, trip: trip("theirs"), clientId: "other" });
+      await tick();
+      expect(parseSpy).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
+    }
+    t.sync.stop();
+  });
+
+  it("checkStillShared uses api.exists when available and skips while navigator.onLine is false", async () => {
+    const t = setup();
+    const exists = vi.fn(async () => false);
+    (t.api as ShareApi).exists = exists;
+    t.sync.start(LOCAL, SHARE);
+    await tick();
+    vi.stubGlobal("navigator", { onLine: false });
+    try {
+      const es = t.es();
+      es.readyState = 2;
+      es.emit("error");
+      await tick();
+      expect(exists).not.toHaveBeenCalled();
+      expect(t.api.get).not.toHaveBeenCalled();
+
+      vi.stubGlobal("navigator", { onLine: true });
+      es.emit("error");
+      await tick();
+      expect(exists).toHaveBeenCalledWith(SHARE);
+      expect(t.api.get).not.toHaveBeenCalled();
+      expect(t.onUnlinked).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("pauses timers on window offline, reconnects immediately on online, and cleans up listeners on stop", async () => {
+    const listeners = new Map<string, Set<() => void>>();
+    const fakeWindow = {
+      addEventListener: vi.fn((type: string, fn: () => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      }),
+      removeEventListener: vi.fn((type: string, fn: () => void) => {
+        listeners.get(type)?.delete(fn);
+      }),
+    };
+    const emitWin = (type: string) => {
+      for (const fn of listeners.get(type) ?? []) fn();
+    };
+    vi.stubGlobal("window", fakeWindow);
+    try {
+      const t = setup();
+      t.sync.start(LOCAL, SHARE);
+      await tick();
+      expect(t.sources).toHaveLength(1);
+
+      emitWin("offline");
+      expect(t.statuses.at(-1)).toBe("offline");
+      expect(t.sources[0]!.closed).toBe(true);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(t.sources).toHaveLength(1); // no watchdog/reconnect while offline
+
+      emitWin("online");
+      expect(t.sources).toHaveLength(2); // reconnected immediately
+      expect(t.statuses.at(-1)).toBe("syncing");
+
+      t.sync.stop();
+      expect(listeners.get("online")?.size ?? 0).toBe(0);
+      expect(listeners.get("offline")?.size ?? 0).toBe(0);
+      emitWin("online");
+      expect(t.sources).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

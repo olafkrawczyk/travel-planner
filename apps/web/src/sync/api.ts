@@ -24,6 +24,8 @@ export interface ShareApi {
   create(id: string, trip: Trip): Promise<{ rev: number }>;
   /** `trip` is left raw: the caller parses it (so a newer schema can be detected). */
   get(id: string): Promise<{ trip: unknown; rev: number }>;
+  /** Lightweight existence check (avoids parsing a large JSON body just to detect 404). */
+  exists?(id: string): Promise<boolean>;
   save(id: string, body: { trip: Trip; baseRev: number; clientId: string }): Promise<{ rev: number; conflict: boolean }>;
   eventsUrl(id: string): string;
 }
@@ -58,6 +60,18 @@ export function createShareApi(base = "/api", fetchImpl: typeof fetch = (...a) =
       return { rev: r.rev };
     },
     get: (id) => call(`/trips/${id}`),
+    async exists(id) {
+      let res: Response;
+      try {
+        res = await fetchImpl(`${base}/trips/${id}`);
+      } catch (e) {
+        throw new NetworkError(e);
+      }
+      void res.body?.cancel?.().catch(() => {});
+      if (res.status === 404) return false;
+      if (!res.ok) throw new ApiError(res.status);
+      return true;
+    },
     save: (id, body) => call(`/trips/${id}`, { method: "POST", body: JSON.stringify(body) }),
     eventsUrl: (id) => `${base}/trips/${id}/events`,
   };
