@@ -53,20 +53,13 @@ function utilisationOf(dayStart: number, dayEnd: number, endMin: number): number
   return (endMin - dayStart) / windowMin;
 }
 
-function dayUtilisation(problem: Problem, dayIdx: number, order: string[]): number | null {
-  const day = problem.dayList[dayIdx]!;
-  const times = computeTimes(problem, day, order);
-  if (!Number.isFinite(times.endMin)) return null;
-  return utilisationOf(parseHHMM(day.start), parseHHMM(day.end), times.endMin);
-}
-
 /**
  * Per-day contribution to `evaluate`'s objective, cheap to cache: everything
  * `evaluate` needs from one day's `computeTimes` call. See `EvalCache` for
  * why this is split out — a day whose order is untouched for the lifetime of
  * an `alns` run never needs this recomputed.
  */
-interface DayStat {
+export interface DayStat {
   travelMin: number;
   waitMin: number;
   overBudgetMin: number;
@@ -76,9 +69,12 @@ interface DayStat {
   window: number;
 }
 
-function computeDayStat(problem: Problem, dayIdx: number, order: string[]): DayStat {
+export function dayStatFromTimes(
+  problem: Problem,
+  dayIdx: number,
+  times: ReturnType<typeof computeTimes>,
+): DayStat {
   const day = problem.dayList[dayIdx]!;
-  const times = computeTimes(problem, day, order);
   // Forced places (forceDayId === day.id) opted into ending past `day.end`,
   // but only for their own share: `budgetEndMin` is the end of the day's
   // non-forced content, so any overrun by non-forced places is still charged
@@ -100,6 +96,97 @@ function computeDayStat(problem: Problem, dayIdx: number, order: string[]): DayS
     util,
     window: Math.max(1, dayEnd - dayStart),
   };
+}
+
+export function computeDayStat(problem: Problem, dayIdx: number, order: string[]): DayStat {
+  const day = problem.dayList[dayIdx]!;
+  return dayStatFromTimes(problem, dayIdx, computeTimes(problem, day, order));
+}
+
+function countPoolDropped(problem: Problem, pool: readonly string[]): { mustDropped: number; niceDropped: number } {
+  let mustDropped = 0;
+  let niceDropped = 0;
+  for (let i = 0; i < pool.length; i++) {
+    const p = problem.placesById.get(pool[i]!);
+    if (!p) continue;
+    if (p.priority === 1) mustDropped++;
+    else niceDropped++;
+  }
+  return { mustDropped, niceDropped };
+}
+
+function buildDayStats(problem: Problem, state: State, cache?: EvalCache): DayStat[] {
+  const len = problem.dayList.length;
+  const stats = new Array<DayStat>(len);
+  for (let d = 0; d < len; d++) {
+    stats[d] = cache?.staticStats.get(d) ?? computeDayStat(problem, d, state.days[d] ?? []);
+  }
+  return stats;
+}
+
+function stayGroupImbalance(problem: Problem, dayStats: readonly DayStat[]): number {
+  let imbalance = 0;
+  const groups = problem.stayGroups;
+  for (let g = 0; g < groups.length; g++) {
+    const group = groups[g]!;
+    let count = 0;
+    let utilSum = 0;
+    let windowSum = 0;
+    for (let i = 0; i < group.length; i++) {
+      const s = dayStats[group[i]!];
+      if (s && s.util !== null) {
+        count++;
+        utilSum += s.util;
+        windowSum += s.window;
+      }
+    }
+    if (count > 1) {
+      const mean = utilSum / count;
+      let totalAbsDev = 0;
+      for (let i = 0; i < group.length; i++) {
+        const s = dayStats[group[i]!];
+        if (s && s.util !== null) totalAbsDev += Math.abs(s.util - mean);
+      }
+      imbalance += totalAbsDev * (windowSum / count);
+    }
+  }
+  return imbalance;
+}
+
+/**
+ * Scalar objective computed directly from precomputed per-day stats and pool
+ * drop counts — zero allocations, used inside incremental balance operators,
+ * the `alns` loop, and `finalize`.
+ */
+export function objectiveFromDayStats(
+  problem: Problem,
+  dayStats: readonly DayStat[],
+  poolMustDropped: number,
+  poolNiceDropped: number,
+): number {
+  let travelMin = 0;
+  let waitMin = 0;
+  let infeasibleDays = 0;
+  let overBudgetMin = 0;
+  for (let d = 0; d < dayStats.length; d++) {
+    const stat = dayStats[d]!;
+    travelMin += stat.travelMin;
+    waitMin += stat.waitMin;
+    if (stat.infeasible) infeasibleDays++;
+    overBudgetMin += stat.overBudgetMin;
+  }
+  const w = problem.weights;
+  const dayImbalanceWeight = problem.settings?.solverStrategy === "clusterFirst" ? 0 : w.dayImbalance;
+  const imbalance = dayImbalanceWeight !== 0 ? stayGroupImbalance(problem, dayStats) : 0;
+  return (
+    w.travel * travelMin +
+    w.wait * waitMin +
+    w.mustDropped * poolMustDropped +
+    w.niceDropped * poolNiceDropped +
+    dayImbalanceWeight * imbalance +
+    w.overBudget * overBudgetMin +
+    infeasibleDays * BIG_PENALTY
+  );
 }
 
 /**
@@ -137,77 +224,43 @@ export function evaluate(problem: Problem, state: State, cache?: EvalCache): Eva
   let waitMin = 0;
   let infeasibleDays = 0;
   let overBudgetMin = 0;
-  // Locked days are included here (they are part of the trip the user sees)
-  // even though the balance *operators* below (`mostLoadedDay`,
-  // `candidateRecipient`) skip them entirely — see those functions' docs.
-  const dayStats: (DayStat | undefined)[] = new Array(problem.dayList.length);
-  for (let d = 0; d < problem.dayList.length; d++) {
-    const stat = cache?.staticStats.get(d) ?? computeDayStat(problem, d, state.days[d] ?? []);
-    dayStats[d] = stat.util !== null ? stat : undefined;
+  const dayStats = buildDayStats(problem, state, cache);
+  for (let d = 0; d < dayStats.length; d++) {
+    const stat = dayStats[d]!;
     travelMin += stat.travelMin;
     waitMin += stat.waitMin;
     if (stat.infeasible) infeasibleDays++;
     overBudgetMin += stat.overBudgetMin;
   }
-  let mustDropped = 0;
-  let niceDropped = 0;
-  for (const id of state.pool) {
-    const p = problem.placesById.get(id);
-    if (!p) continue;
-    if (p.priority === 1) mustDropped++;
-    else niceDropped++;
-  }
-  let imbalance = 0;
+  const { mustDropped, niceDropped } = countPoolDropped(problem, state.pool);
+  const imbalance = stayGroupImbalance(problem, dayStats);
   let utilisationSpread = 0;
-  for (const group of problem.stayGroups) {
-    const groupStats = group.map((d) => dayStats[d]).filter((s) => s !== undefined) as { util: number; window: number }[];
-    if (groupStats.length > 1) {
-      const mean = groupStats.reduce((a, s) => a + s.util, 0) / groupStats.length;
-      // Total (not mean) absolute deviation, scaled to minutes by the mean
-      // window length.
-      const totalAbsDev = groupStats.reduce((a, s) => a + Math.abs(s.util - mean), 0);
-      const meanWindow = groupStats.reduce((a, s) => a + s.window, 0) / groupStats.length;
-      imbalance += totalAbsDev * meanWindow;
-      const groupSpread = Math.max(...groupStats.map((s) => s.util)) - Math.min(...groupStats.map((s) => s.util));
-      utilisationSpread = Math.max(utilisationSpread, groupSpread);
+  for (let g = 0; g < problem.stayGroups.length; g++) {
+    const group = problem.stayGroups[g]!;
+    let count = 0;
+    let minUtil = Number.POSITIVE_INFINITY;
+    let maxUtil = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < group.length; i++) {
+      const s = dayStats[group[i]!];
+      if (s && s.util !== null) {
+        count++;
+        if (s.util < minUtil) minUtil = s.util;
+        if (s.util > maxUtil) maxUtil = s.util;
+      }
     }
+    if (count > 1 && maxUtil - minUtil > utilisationSpread) utilisationSpread = maxUtil - minUtil;
   }
-  
-  // Region coherence under clusterFirst is enforced at the OPERATOR level
-  // (see `regionCompatible`, used by `insertPlace` and threaded through
-  // `recreate`/`relocateDay`/`swapDays`), not as an objective term. An
-  // earlier version of this function added an unconditional `regionMixing`
-  // term here weighted at `BIG_PENALTY` (1e9/mismatched place) — six orders
-  // of magnitude above `mustDropped` (1000/place) — which fired on every
-  // solve regardless of strategy and made ALNS prefer dropping hundreds of
-  // must-see places over accepting one region-mixed day. Blocking
-  // incompatible moves at the source costs nothing to apply consistently and
-  // needs no weight tuned against the rest of the objective, so the term was
-  // removed rather than reweighted — see design.md Decision 2.5 in the
-  // cluster-first-strategy change for the full rationale.
-  const w = problem.settings?.solverStrategy === "clusterFirst"
-    ? { ...problem.weights, dayImbalance: 0 } // In clusterFirst, regions naturally dictate imbalance
-    : problem.weights;
-
+  const w = problem.weights;
+  const dayImbalanceWeight = problem.settings?.solverStrategy === "clusterFirst" ? 0 : w.dayImbalance;
   const objective =
     w.travel * travelMin +
     w.wait * waitMin +
     w.mustDropped * mustDropped +
     w.niceDropped * niceDropped +
-    w.dayImbalance * imbalance +
+    dayImbalanceWeight * imbalance +
     w.overBudget * overBudgetMin +
     infeasibleDays * BIG_PENALTY;
-
-  return {
-    objective,
-    travelMin,
-    waitMin,
-    mustDropped,
-    niceDropped,
-    imbalance,
-    utilisationSpread,
-    overBudgetMin,
-  };
+  return { objective, travelMin, waitMin, mustDropped, niceDropped, imbalance, utilisationSpread, overBudgetMin };
 }
 
 /**
@@ -221,14 +274,16 @@ export function evaluate(problem: Problem, state: State, cache?: EvalCache): Eva
  * `alns` hot loop), behaviour is unchanged: a full deep copy.
  */
 export function cloneState(s: State, activeDays?: readonly number[]): State {
+  const days = s.days.slice();
   if (!activeDays) {
-    return { days: s.days.map((d) => [...d]), pool: [...s.pool] };
+    for (let i = 0; i < days.length; i++) days[i] = days[i]!.slice();
+  } else {
+    for (let i = 0; i < activeDays.length; i++) {
+      const d = activeDays[i]!;
+      if (d >= 0 && d < days.length) days[d] = days[d]!.slice();
+    }
   }
-  const activeSet = new Set(activeDays);
-  return {
-    days: s.days.map((d, i) => (activeSet.has(i) ? [...d] : d)),
-    pool: [...s.pool],
-  };
+  return { days, pool: s.pool.slice() };
 }
 
 /**
@@ -283,9 +338,11 @@ function ruin(
   rng: Rng,
   activeDays: number[],
   pinnedToDay?: Map<string, number>,
+  changedDays?: Uint8Array,
 ): string[] {
   const scheduled: { dayIdx: number; pos: number; id: string }[] = [];
-  for (const d of activeDays) {
+  for (let ai = 0; ai < activeDays.length; ai++) {
+    const d = activeDays[ai]!;
     const list = state.days[d] ?? [];
     for (let pos = 0; pos < list.length; pos++) {
       scheduled.push({ dayIdx: d, pos, id: list[pos]! });
@@ -300,40 +357,29 @@ function ruin(
   // drag pins (same rule as `isProtected` for the balance operators).
   const pins = pinIndex(problem);
   const onPinnedDay: string[] = [];
-  for (const s of scheduled) if (pins.get(s.id)?.day === s.dayIdx) onPinnedDay.push(s.id);
-  const keepPinned = (victims: Set<string>): void => {
-    if (pinnedToDay) for (const id of pinnedToDay.keys()) victims.delete(id);
-    for (const id of onPinnedDay) victims.delete(id);
-  };
+  for (let i = 0; i < scheduled.length; i++) {
+    const s = scheduled[i]!;
+    if (pins.get(s.id)?.day === s.dayIdx) onPinnedDay.push(s.id);
+  }
 
+  let victims: Set<string>;
   const strategy = randInt(rng, 3);
   if (strategy === 0) {
     // Random ruin
     const shuffled = shuffle(rng, scheduled.map((s) => s.id));
-    const victims = new Set(shuffled.slice(0, q));
-    keepPinned(victims);
-    for (const d of activeDays) {
-      const before = state.days[d] ?? [];
-      const kept = before.filter((id) => !victims.has(id));
-      removed.push(...(before.filter((id) => victims.has(id))));
-      state.days[d] = kept;
-    }
+    victims = new Set(shuffled.slice(0, q));
   } else if (strategy === 1) {
     // Geographic ruin: a random place plus its nearest neighbours.
     const seedEntry = pick(rng, scheduled);
     const distances = scheduled
       .map((s) => ({
-        ...s,
+        id: s.id,
         dist: problem.matrix.minutes(seedEntry.id, s.id),
       }))
       .sort((a, b) => a.dist - b.dist);
-    const victims = new Set(distances.slice(0, q).map((s) => s.id));
-    keepPinned(victims);
-    for (const d of activeDays) {
-      const before = state.days[d] ?? [];
-      removed.push(...(before.filter((id) => victims.has(id))));
-      state.days[d] = before.filter((id) => !victims.has(id));
-    }
+    victims = new Set<string>();
+    const lim = Math.min(q, distances.length);
+    for (let i = 0; i < lim; i++) victims.add(distances[i]!.id);
   } else {
     // Worst-detour ruin: places whose removal saves the most travel.
     const scored = scheduled
@@ -344,15 +390,35 @@ function ruin(
         const withIt =
           problem.matrix.minutesForDay(prev, s.id, s.dayIdx) + problem.matrix.minutesForDay(s.id, next, s.dayIdx);
         const withoutIt = problem.matrix.minutesForDay(prev, next, s.dayIdx);
-        return { ...s, saving: withIt - withoutIt };
+        return { id: s.id, saving: withIt - withoutIt };
       })
       .sort((a, b) => b.saving - a.saving);
-    const victims = new Set(scored.slice(0, q).map((s) => s.id));
-    keepPinned(victims);
-    for (const d of activeDays) {
-      const before = state.days[d] ?? [];
-      removed.push(...(before.filter((id) => victims.has(id))));
-      state.days[d] = before.filter((id) => !victims.has(id));
+    victims = new Set<string>();
+    const lim = Math.min(q, scored.length);
+    for (let i = 0; i < lim; i++) victims.add(scored[i]!.id);
+  }
+
+  if (pinnedToDay) for (const id of pinnedToDay.keys()) victims.delete(id);
+  for (let i = 0; i < onPinnedDay.length; i++) victims.delete(onPinnedDay[i]!);
+
+  // Single-pass partition: skip allocating a new array for days with no victims.
+  for (let ai = 0; ai < activeDays.length; ai++) {
+    const d = activeDays[ai]!;
+    const before = state.days[d];
+    if (!before || before.length === 0) continue;
+    let kept: string[] | null = null;
+    for (let i = 0; i < before.length; i++) {
+      const id = before[i]!;
+      if (victims.has(id)) {
+        if (kept === null) kept = before.slice(0, i);
+        removed.push(id);
+      } else if (kept !== null) {
+        kept.push(id);
+      }
+    }
+    if (kept !== null) {
+      state.days[d] = kept;
+      if (changedDays) changedDays[d] = 1;
     }
   }
   return removed;
@@ -392,45 +458,42 @@ export const DEFAULT_UNDER_LOAD_THRESHOLD = 0.65;
  *    window duration) is below `utilizationThreshold` (default 0.65) and the
  *    candidate place is low-priority (priority !== 1).
  */
-export function regionCompatible(
+function regionCompatibleList(
   problem: Problem,
-  state: State,
   dayIdx: number,
+  list: readonly string[],
   placeId: string,
   utilizationThreshold: number = DEFAULT_UNDER_LOAD_THRESHOLD,
 ): boolean {
-  const region = problem.placesById.get(placeId)?.region;
+  const candidate = problem.placesById.get(placeId);
+  const region = candidate?.region;
   if (!region) return true;
+  if (list.length === 0) return true;
 
-  const dayRegions = new Set<string>();
-  for (const id of state.days[dayIdx] ?? []) {
-    const r = problem.placesById.get(id)?.region;
-    if (r) dayRegions.add(r);
+  const adj = problem.regionAdjacency;
+  const candAdj = adj?.get(region);
+  let hasAnyRegion = false;
+  let dwellSum = 0;
+
+  for (let i = 0; i < list.length; i++) {
+    const p = problem.placesById.get(list[i]!);
+    if (!p) continue;
+    dwellSum += p.dwellMin;
+    const r = p.region;
+    if (!r) continue;
+    hasAnyRegion = true;
+    if (r === region) return true;
+    if (candAdj?.has(r) || adj?.get(r)?.has(region)) return true;
   }
 
-  // An empty day or a day with only unregioned places accepts any region.
-  if (dayRegions.size === 0) return true;
-
-  // Accept if candidate's region is already present on the day (mixed-day fix).
-  if (dayRegions.has(region)) return true;
-
-  // Accept if candidate's region is adjacent to ANY region currently on the day.
-  for (const r of dayRegions) {
-    if (problem.regionAdjacency?.get(r)?.has(region) || problem.regionAdjacency?.get(region)?.has(r)) {
-      return true;
-    }
-  }
+  // A day with only unregioned places accepts any region.
+  if (!hasAnyRegion) return true;
 
   // Under-utilized day bypass: allow low-priority places on days loaded below threshold.
-  const candidate = problem.placesById.get(placeId);
-  if (utilizationThreshold > 0 && (candidate?.priority ?? 2) !== 1) {
+  if (utilizationThreshold > 0 && (candidate.priority ?? 2) !== 1) {
     const day = problem.dayList[dayIdx];
     if (day) {
       const dayWindowMin = Math.max(1, parseHHMM(day.end) - parseHHMM(day.start));
-      let dwellSum = 0;
-      for (const id of state.days[dayIdx] ?? []) {
-        dwellSum += problem.placesById.get(id)?.dwellMin ?? 0;
-      }
       if (dwellSum / dayWindowMin < utilizationThreshold) {
         return true;
       }
@@ -438,6 +501,103 @@ export function regionCompatible(
   }
 
   return false;
+}
+
+export function regionCompatible(
+  problem: Problem,
+  state: State,
+  dayIdx: number,
+  placeId: string,
+  utilizationThreshold: number = DEFAULT_UNDER_LOAD_THRESHOLD,
+): boolean {
+  return regionCompatibleList(problem, dayIdx, state.days[dayIdx] ?? [], placeId, utilizationThreshold);
+}
+
+function insertAt(list: readonly string[], pos: number, id: string): string[] {
+  const out = new Array<string>(list.length + 1);
+  for (let i = 0; i < pos; i++) out[i] = list[i]!;
+  out[pos] = id;
+  for (let i = pos; i < list.length; i++) out[i + 1] = list[i]!;
+  return out;
+}
+
+function removeItem(list: readonly string[], id: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const x = list[i]!;
+    if (x !== id) out.push(x);
+  }
+  return out;
+}
+
+/**
+ * Find the cheapest feasible insertion position of `placeId` into `list` on
+ * `dayIdx`, returning both the winning index and its already-computed `DayStat`.
+ * Computes the valid pin bracket `[minPos, maxPos]` once in O(L) and reuses a
+ * single scratch array across positions.
+ */
+function bestInsertion(
+  problem: Problem,
+  dayIdx: number,
+  list: readonly string[],
+  placeId: string,
+  relaxBudget = false,
+  respectRegions = false,
+): { pos: number; stat: DayStat } | null {
+  const day = problem.dayList[dayIdx]!;
+  // Locked days are never modified by insertion.
+  if (day.locked) return null;
+  // A day.pinnedOrder member may only ever sit on its pinned day.
+  const pin = pinIndex(problem).get(placeId);
+  if (pin && pin.day !== dayIdx) return null;
+  if (respectRegions && !regionCompatibleList(problem, dayIdx, list, placeId)) return null;
+
+  const len = list.length;
+  let minPos = 0;
+  let maxPos = len;
+  if (pin !== undefined) {
+    const pins = pinIndex(problem);
+    let lastRank = -1;
+    for (let i = 0; i < len; i++) {
+      const p = pins.get(list[i]!);
+      if (!p || p.day !== dayIdx) continue;
+      if (p.rank < lastRank) return null;
+      lastRank = p.rank;
+      if (p.rank < pin.rank) {
+        minPos = i + 1;
+      } else if (p.rank > pin.rank && maxPos === len) {
+        maxPos = i;
+      }
+    }
+    if (minPos > maxPos) return null;
+  }
+
+  const trial = new Array<string>(len + 1);
+  for (let i = 0; i < minPos; i++) trial[i] = list[i]!;
+  trial[minPos] = placeId;
+  for (let i = minPos; i < len; i++) trial[i + 1] = list[i]!;
+
+  const wTravel = problem.weights.travel;
+  const wWait = problem.weights.wait;
+  let bestPos = -1;
+  let bestCost = Number.POSITIVE_INFINITY;
+  let bestTimes: ReturnType<typeof computeTimes> | null = null;
+  for (let pos = minPos; pos <= maxPos; pos++) {
+    if (pos > minPos) {
+      trial[pos - 1] = list[pos - 1]!;
+      trial[pos] = placeId;
+    }
+    const times = computeTimes(problem, day, trial, relaxBudget);
+    if (!times.feasible) continue;
+    const cost = wTravel * times.travelMin + wWait * times.waitMin;
+    if (cost < bestCost) {
+      bestCost = cost;
+      bestPos = pos;
+      bestTimes = times;
+    }
+  }
+  if (bestPos < 0 || !bestTimes) return null;
+  return { pos: bestPos, stat: dayStatFromTimes(problem, dayIdx, bestTimes) };
 }
 
 /**
@@ -458,31 +618,10 @@ export function insertPlace(
   relaxBudget = false,
   respectRegions = false,
 ): boolean {
-  const day = problem.dayList[dayIdx]!;
-  // Locked days are never modified by insertion.
-  if (day.locked) return false;
-  // A day.pinnedOrder member may only ever sit on its pinned day.
-  const pin = pinIndex(problem).get(placeId);
-  if (pin && pin.day !== dayIdx) return false;
-  if (respectRegions && !regionCompatible(problem, state, dayIdx, placeId)) return false;
   const list = state.days[dayIdx] ?? [];
-  const checkPins = pin !== undefined;
-  let bestPos = -1;
-  let bestCost = Number.POSITIVE_INFINITY;
-  for (let pos = 0; pos <= list.length; pos++) {
-    const trial = [...list.slice(0, pos), placeId, ...list.slice(pos)];
-    // Inserting a pinned place must not change the pinned relative order.
-    if (checkPins && !respectsPinnedOrder(problem, dayIdx, trial)) continue;
-    const times = computeTimes(problem, day, trial, relaxBudget);
-    if (!times.feasible) continue;
-    const cost = problem.weights.travel * times.travelMin + problem.weights.wait * times.waitMin;
-    if (cost < bestCost) {
-      bestCost = cost;
-      bestPos = pos;
-    }
-  }
-  if (bestPos < 0) return false;
-  state.days[dayIdx] = [...list.slice(0, bestPos), placeId, ...list.slice(bestPos)];
+  const res = bestInsertion(problem, dayIdx, list, placeId, relaxBudget, respectRegions);
+  if (!res) return false;
+  state.days[dayIdx] = insertAt(list, res.pos, placeId);
   return true;
 }
 
@@ -517,56 +656,45 @@ function isProtected(
   );
 }
 
-/** The active day with the largest overrun, or -1 when none is over budget. */
-function worstOverBudgetDay(problem: Problem, state: State, activeDays: number[]): number {
+const MIN_LOAD_GAP = 0.15;
+
+interface DonorInfo {
+  dayIdx: number;
+  overBudget: boolean;
+  utilisation: number;
+}
+
+/**
+ * The active, unlocked day to draw work from, computed directly from cached
+ * per-day stats (0 `computeTimes` calls). Over-budget days take priority over
+ * ordinary utilisation imbalance.
+ */
+function mostLoadedDayFromStats(
+  problem: Problem,
+  dayStats: readonly DayStat[],
+  activeDays: readonly number[],
+): DonorInfo | null {
   let worst = -1;
   let worstOver = 0;
-  for (const d of activeDays) {
+  for (let i = 0; i < activeDays.length; i++) {
+    const d = activeDays[i]!;
     if (problem.dayList[d]!.locked) continue;
-    const over = overMinutes(problem, d, state.days[d] ?? []);
+    const over = dayStats[d]!.overBudgetMin;
     if (over > worstOver) {
       worstOver = over;
       worst = d;
     }
   }
-  return worst;
-}
-
-/**
- * Utilisation-fraction gap a recipient day must trail the donor by before the
- * balance operators consider it a target for *ordinary* load imbalance (no
- * day over budget) — the "meaningfully less loaded" bar from the design doc.
- * Without this gate, ordinary balancing would happily shuffle two
- * near-identical days back and forth for a sliver of objective improvement,
- * competing with ruin-and-recreate for iterations to no real benefit. An
- * over-budget donor bypasses the gate entirely (see `candidateRecipient`):
- * getting a genuine overrun back under budget outranks how evenly the rest
- * of the trip compares.
- */
-const MIN_LOAD_GAP = 0.15;
-
-/**
- * The active, unlocked day to draw work from: the worst over-budget day when
- * one exists (top priority — a real overrun always outranks ordinary
- * unevenness), otherwise the most-loaded (highest utilisation) active day.
- * Locked days never donate. Returns null when there is nothing measurable to
- * balance.
- */
-function mostLoadedDay(
-  problem: Problem,
-  state: State,
-  activeDays: number[],
-): { dayIdx: number; overBudget: boolean; utilisation: number } | null {
-  const worst = worstOverBudgetDay(problem, state, activeDays);
   if (worst >= 0) {
-    const util = dayUtilisation(problem, worst, state.days[worst] ?? []) ?? Number.POSITIVE_INFINITY;
+    const util = dayStats[worst]!.util ?? Number.POSITIVE_INFINITY;
     return { dayIdx: worst, overBudget: true, utilisation: util };
   }
   let best = -1;
   let bestUtil = Number.NEGATIVE_INFINITY;
-  for (const d of activeDays) {
+  for (let i = 0; i < activeDays.length; i++) {
+    const d = activeDays[i]!;
     if (problem.dayList[d]!.locked) continue;
-    const util = dayUtilisation(problem, d, state.days[d] ?? []);
+    const util = dayStats[d]!.util;
     if (util === null) continue;
     if (util > bestUtil) {
       bestUtil = util;
@@ -577,26 +705,80 @@ function mostLoadedDay(
 }
 
 /**
- * Whether `target` is a legitimate balance-operator recipient for `donor`.
- * A day already over budget, the donor day itself, and locked days never
- * qualify. Beyond that: an over-budget donor may unload onto ANY
- * under-budget day (legacy behaviour, unchanged); an ordinary-imbalance
- * donor may only unload onto a day trailing it by at least `MIN_LOAD_GAP` —
- * see that constant's doc for why.
+ * Whether `target` is a legitimate balance-operator recipient for `donor`,
+ * using cached per-day stats (0 `computeTimes` calls).
  */
-function candidateRecipient(
+function candidateRecipientFromStats(
   problem: Problem,
-  state: State,
+  dayStats: readonly DayStat[],
   target: number,
-  donor: { dayIdx: number; overBudget: boolean; utilisation: number },
+  donor: DonorInfo,
 ): boolean {
   if (target === donor.dayIdx) return false;
   if (problem.dayList[target]!.locked) return false;
-  if (overMinutes(problem, target, state.days[target] ?? []) > 0) return false;
+  const stat = dayStats[target]!;
+  if (stat.overBudgetMin > 0) return false;
   if (donor.overBudget) return true;
-  const targetUtil = dayUtilisation(problem, target, state.days[target] ?? []);
-  if (targetUtil === null) return false;
-  return donor.utilisation - targetUtil >= MIN_LOAD_GAP;
+  if (stat.util === null) return false;
+  return donor.utilisation - stat.util >= MIN_LOAD_GAP;
+}
+
+interface BalanceResult {
+  stats: DayStat[];
+  obj: number;
+}
+
+function relocateDayWithStats(
+  problem: Problem,
+  state: State,
+  rng: Rng,
+  activeDays: number[],
+  baseDayStats: readonly DayStat[],
+  donor: DonorInfo,
+  pinnedToDay?: Map<string, number>,
+): BalanceResult | null {
+  const worst = donor.dayIdx;
+  const respectRegions = problem.settings?.solverStrategy === "clusterFirst";
+  const worstList = state.days[worst] ?? [];
+  const candidates = worstList.filter((id) => !isProtected(problem, worst, id, pinnedToDay));
+  if (candidates.length === 0) return null;
+  // Preserve exact RNG draw order: shuffle before checking validTargets.
+  shuffle(rng, candidates);
+
+  const validTargets = activeDays.filter((t) => candidateRecipientFromStats(problem, baseDayStats, t, donor));
+  if (validTargets.length === 0) return null;
+
+  const { mustDropped, niceDropped } = countPoolDropped(problem, state.pool);
+  const dayStats = baseDayStats.slice();
+  const origWorstStat = dayStats[worst]!;
+  let bestObj = objectiveFromDayStats(problem, dayStats, mustDropped, niceDropped);
+  let best: { id: string; target: number; pos: number; worstList: string[]; worstStat: DayStat; targetStat: DayStat } | null = null;
+
+  for (const id of candidates) {
+    const worstWithoutId = removeItem(worstList, id);
+    const worstWithoutStat = computeDayStat(problem, worst, worstWithoutId);
+    dayStats[worst] = worstWithoutStat;
+    for (const target of validTargets) {
+      const ins = bestInsertion(problem, target, state.days[target] ?? [], id, false, respectRegions);
+      if (!ins) continue;
+      const origTargetStat = dayStats[target]!;
+      dayStats[target] = ins.stat;
+      const obj = objectiveFromDayStats(problem, dayStats, mustDropped, niceDropped);
+      dayStats[target] = origTargetStat;
+      if (obj < bestObj - 1e-9) {
+        bestObj = obj;
+        best = { id, target, pos: ins.pos, worstList: worstWithoutId, worstStat: worstWithoutStat, targetStat: ins.stat };
+      }
+    }
+    dayStats[worst] = origWorstStat;
+  }
+
+  if (!best) return null;
+  state.days[worst] = best.worstList;
+  state.days[best.target] = insertAt(state.days[best.target] ?? [], best.pos, best.id);
+  dayStats[worst] = best.worstStat;
+  dayStats[best.target] = best.targetStat;
+  return { stats: dayStats, obj: bestObj };
 }
 
 /**
@@ -615,37 +797,76 @@ export function relocateDay(
   pinnedToDay?: Map<string, number>,
   cache?: EvalCache,
 ): boolean {
-  const donor = mostLoadedDay(problem, state, activeDays);
+  const dayStats = buildDayStats(problem, state, cache);
+  const donor = mostLoadedDayFromStats(problem, dayStats, activeDays);
   if (!donor) return false;
+  return relocateDayWithStats(problem, state, rng, activeDays, dayStats, donor, pinnedToDay) !== null;
+}
+
+function swapDaysWithStats(
+  problem: Problem,
+  state: State,
+  rng: Rng,
+  activeDays: number[],
+  baseDayStats: readonly DayStat[],
+  donor: DonorInfo,
+  pinnedToDay?: Map<string, number>,
+): BalanceResult | null {
   const worst = donor.dayIdx;
-  // clusterFirst-only: never relocate a place onto a day that would newly
-  // mix it with a different, already-established region there (see
-  // `regionCompatible`). routeFirst is unaffected (region stays inert).
   const respectRegions = problem.settings?.solverStrategy === "clusterFirst";
-  const candidates = (state.days[worst] ?? []).filter(
-    (id) => !isProtected(problem, worst, id, pinnedToDay),
-  );
-  if (candidates.length === 0) return false;
-  shuffle(rng, candidates);
-  let bestObj = evaluate(problem, state, cache).objective;
-  let best: { id: string; target: number } | null = null;
-  for (const id of candidates) {
-    const base = cloneState(state, activeDays);
-    base.days[worst] = (base.days[worst] ?? []).filter((x) => x !== id);
-    for (const target of activeDays) {
-      if (!candidateRecipient(problem, state, target, donor)) continue;
-      const trial = cloneState(base, activeDays);
-      if (!insertPlace(problem, trial, target, id, false, respectRegions)) continue;
-      const obj = evaluate(problem, trial, cache).objective;
-      if (obj < bestObj - 1e-9) {
-        bestObj = obj;
-        best = { id, target };
+  const worstList = state.days[worst] ?? [];
+  const aCandidates = worstList.filter((id) => !isProtected(problem, worst, id, pinnedToDay));
+  if (aCandidates.length === 0) return null;
+
+  const bCandidates: { id: string; day: number; withoutB: string[] }[] = [];
+  for (const d of activeDays) {
+    if (!candidateRecipientFromStats(problem, baseDayStats, d, donor)) continue;
+    const dList = state.days[d] ?? [];
+    for (const id of dList) {
+      if (!isProtected(problem, d, id, pinnedToDay)) bCandidates.push({ id, day: d, withoutB: removeItem(dList, id) });
+    }
+  }
+  if (bCandidates.length === 0) return null;
+  shuffle(rng, aCandidates);
+  shuffle(rng, bCandidates);
+
+  const { mustDropped, niceDropped } = countPoolDropped(problem, state.pool);
+  const dayStats = baseDayStats.slice();
+  const origWorstStat = dayStats[worst]!;
+  const baseObj = objectiveFromDayStats(problem, dayStats, mustDropped, niceDropped);
+  let best: {
+    a: string; b: string; bDay: number; aPos: number; bPos: number;
+    worstWithoutA: string[]; bDayWithoutB: string[]; worstStat: DayStat; bDayStat: DayStat; obj: number;
+  } | null = null;
+
+  for (const a of aCandidates) {
+    const worstWithoutA = removeItem(worstList, a);
+    for (const bc of bCandidates) {
+      const insA = bestInsertion(problem, bc.day, bc.withoutB, a, false, respectRegions);
+      if (!insA) continue;
+      const insB = bestInsertion(problem, worst, worstWithoutA, bc.id, false, respectRegions);
+      if (!insB) continue;
+      const origBDayStat = dayStats[bc.day]!;
+      dayStats[bc.day] = insA.stat;
+      dayStats[worst] = insB.stat;
+      const obj = objectiveFromDayStats(problem, dayStats, mustDropped, niceDropped);
+      dayStats[bc.day] = origBDayStat;
+      dayStats[worst] = origWorstStat;
+      if (obj < baseObj - 1e-9 && (best === null || obj < best.obj)) {
+        best = {
+          a, b: bc.id, bDay: bc.day, aPos: insA.pos, bPos: insB.pos,
+          worstWithoutA, bDayWithoutB: bc.withoutB, worstStat: insB.stat, bDayStat: insA.stat, obj,
+        };
       }
     }
   }
-  if (!best) return false;
-  state.days[worst] = (state.days[worst] ?? []).filter((x) => x !== best.id);
-  return insertPlace(problem, state, best.target, best.id, false, respectRegions);
+
+  if (!best) return null;
+  state.days[best.bDay] = insertAt(best.bDayWithoutB, best.aPos, best.a);
+  state.days[worst] = insertAt(best.worstWithoutA, best.bPos, best.b);
+  dayStats[best.bDay] = best.bDayStat;
+  dayStats[worst] = best.worstStat;
+  return { stats: dayStats, obj: best.obj };
 }
 
 /**
@@ -664,47 +885,10 @@ export function swapDays(
   pinnedToDay?: Map<string, number>,
   cache?: EvalCache,
 ): boolean {
-  const donor = mostLoadedDay(problem, state, activeDays);
+  const dayStats = buildDayStats(problem, state, cache);
+  const donor = mostLoadedDayFromStats(problem, dayStats, activeDays);
   if (!donor) return false;
-  const worst = donor.dayIdx;
-  // clusterFirst-only: see `relocateDay`'s matching comment.
-  const respectRegions = problem.settings?.solverStrategy === "clusterFirst";
-  const aCandidates = (state.days[worst] ?? []).filter(
-    (id) => !isProtected(problem, worst, id, pinnedToDay),
-  );
-  if (aCandidates.length === 0) return false;
-  const bCandidates: { id: string; day: number }[] = [];
-  for (const d of activeDays) {
-    if (!candidateRecipient(problem, state, d, donor)) continue;
-    for (const id of state.days[d] ?? []) {
-      if (!isProtected(problem, d, id, pinnedToDay)) bCandidates.push({ id, day: d });
-    }
-  }
-  if (bCandidates.length === 0) return false;
-  shuffle(rng, aCandidates);
-  shuffle(rng, bCandidates);
-  const baseObj = evaluate(problem, state, cache).objective;
-  let best: { a: string; b: string; bDay: number; obj: number } | null = null;
-  for (const a of aCandidates) {
-    for (const { id: b, day: bDay } of bCandidates) {
-      const trial = cloneState(state, activeDays);
-      trial.days[worst] = (trial.days[worst] ?? []).filter((x) => x !== a);
-      trial.days[bDay] = (trial.days[bDay] ?? []).filter((x) => x !== b);
-      if (!insertPlace(problem, trial, bDay, a, false, respectRegions)) continue;
-      if (!insertPlace(problem, trial, worst, b, false, respectRegions)) continue;
-      const obj = evaluate(problem, trial, cache).objective;
-      if (obj < baseObj - 1e-9 && (best === null || obj < best.obj)) {
-        best = { a, b, bDay, obj };
-      }
-    }
-  }
-  if (!best) return false;
-  state.days[worst] = (state.days[worst] ?? []).filter((x) => x !== best.a);
-  state.days[best.bDay] = (state.days[best.bDay] ?? []).filter((x) => x !== best.b);
-  return (
-    insertPlace(problem, state, best.bDay, best.a, false, respectRegions) &&
-    insertPlace(problem, state, worst, best.b, false, respectRegions)
-  );
+  return swapDaysWithStats(problem, state, rng, activeDays, dayStats, donor, pinnedToDay) !== null;
 }
 
 /** Re-insert removed places (priority/appointment first) across active days. */
@@ -714,6 +898,8 @@ function recreate(
   toInsert: string[],
   activeDays: number[],
   pinnedToDay?: Map<string, number>,
+  candStats?: DayStat[],
+  changedDays?: Uint8Array,
 ): void {
   // clusterFirst-only: see `relocateDay`'s matching comment. A place pinned
   // to a specific day (an explicit drag) always bypasses the check for that
@@ -744,7 +930,12 @@ function recreate(
       if (p?.appointment && p.appointment.dayId !== day.id) continue;
       // A force-inserted place stays on its forced day through ruin/recreate.
       if (p?.forceDayId && p.forceDayId !== day.id) continue;
-      if (insertPlace(problem, state, d, id, false, respectRegions)) {
+      const list = state.days[d] ?? [];
+      const ins = bestInsertion(problem, d, list, id, false, respectRegions);
+      if (ins) {
+        state.days[d] = insertAt(list, ins.pos, id);
+        if (candStats) candStats[d] = ins.stat;
+        if (changedDays) changedDays[d] = 0;
         inserted = true;
         break;
       }
@@ -757,16 +948,19 @@ function recreate(
 
 /**
  * Max-min utilisation gap among unlocked active days (locked/infeasible days
- * excluded) — a cheap proxy for "is there daylight between the busiest and
- * quietest day worth interrupting ruin-and-recreate for" (see
- * `IMBALANCE_GATE_THRESHOLD`).
+ * excluded), computed directly from cached per-day stats (0 `computeTimes` calls).
  */
-function loadSpread(problem: Problem, state: State, activeDays: number[]): number {
+function loadSpreadFromStats(
+  problem: Problem,
+  dayStats: readonly DayStat[],
+  activeDays: readonly number[],
+): number {
   let min = Number.POSITIVE_INFINITY;
   let max = Number.NEGATIVE_INFINITY;
-  for (const d of activeDays) {
+  for (let i = 0; i < activeDays.length; i++) {
+    const d = activeDays[i]!;
     if (problem.dayList[d]!.locked) continue;
-    const util = dayUtilisation(problem, d, state.days[d] ?? []);
+    const util = dayStats[d]!.util;
     if (util === null) continue;
     if (util < min) min = util;
     if (util > max) max = util;
@@ -997,9 +1191,12 @@ export function alns(problem: Problem, initial: State, opts: AlnsOptions): AlnsR
   const cache = buildEvalCache(problem, initial, activeDays);
 
   let current = initial;
+  let curStats = buildDayStats(problem, initial, cache);
+  const initPool = countPoolDropped(problem, initial.pool);
   let best = cloneState(initial, activeDays);
-  let bestObj = evaluate(problem, best, cache).objective;
+  let bestObj = objectiveFromDayStats(problem, curStats, initPool.mustDropped, initPool.niceDropped);
   let curObj = bestObj;
+  const changedDays = new Uint8Array(problem.dayList.length);
 
   // bestObj is finite in practice now that `evaluate` keeps the imbalance term
   // finite, but this guard stays regardless: a non-finite bestObj would make
@@ -1025,31 +1222,57 @@ export function alns(problem: Problem, initial: State, opts: AlnsOptions): AlnsR
     // swap-days when relocation alone finds no improving move. Both are
     // strict-improvement local search over the split, so an applied move
     // replaces ruin/recreate for this iteration.
-    const donor = mostLoadedDay(problem, candidate, activeDays);
+    const donor = mostLoadedDayFromStats(problem, curStats, activeDays);
     const attemptBalance =
       donor !== null &&
       (donor.overBudget ||
-        rng() < balanceAttemptProbability(loadSpread(problem, candidate, activeDays)));
-    const balanced =
-      attemptBalance &&
-      (relocateDay(problem, candidate, rng, activeDays, opts.pinnedToDay, cache) ||
-        swapDays(problem, candidate, rng, activeDays, opts.pinnedToDay, cache));
-    if (!balanced) {
-      const removed = ruin(problem, candidate, rng, activeDays, opts.pinnedToDay);
+        rng() < balanceAttemptProbability(loadSpreadFromStats(problem, curStats, activeDays)));
+    let balanceRes: BalanceResult | null = null;
+    if (attemptBalance) {
+      balanceRes =
+        relocateDayWithStats(problem, candidate, rng, activeDays, curStats, donor, opts.pinnedToDay) ??
+        swapDaysWithStats(problem, candidate, rng, activeDays, curStats, donor, opts.pinnedToDay);
+    }
+    let candStats: DayStat[];
+    let candObj: number;
+    if (balanceRes) {
+      candStats = balanceRes.stats;
+      candObj = balanceRes.obj;
+    } else {
+      candStats = curStats.slice();
+      const removed = ruin(problem, candidate, rng, activeDays, opts.pinnedToDay, changedDays);
       // The unscheduled pool participates in recreate.
       const poolAttempt = candidate.pool.splice(0);
-      recreate(problem, candidate, [...removed, ...poolAttempt], activeDays, opts.pinnedToDay);
+      recreate(
+        problem,
+        candidate,
+        [...removed, ...poolAttempt],
+        activeDays,
+        opts.pinnedToDay,
+        candStats,
+        changedDays,
+      );
+      for (let ai = 0; ai < activeDays.length; ai++) {
+        const d = activeDays[ai]!;
+        if (changedDays[d]) {
+          candStats[d] = computeDayStat(problem, d, candidate.days[d] ?? []);
+          changedDays[d] = 0;
+        }
+      }
+      const poolCounts = countPoolDropped(problem, candidate.pool);
+      candObj = objectiveFromDayStats(problem, candStats, poolCounts.mustDropped, poolCounts.niceDropped);
     }
 
-    const candObj = evaluate(problem, candidate, cache).objective;
     if (candObj < curObj) {
       current = candidate;
+      curStats = candStats;
       curObj = candObj;
     } else {
       const T = Math.max(TEnd, T0 * Math.pow(TEnd / T0, iter / maxIterations));
       const delta = candObj - curObj;
       if (delta > 0 && rng() < Math.exp(-delta / T)) {
         current = candidate;
+        curStats = candStats;
         curObj = candObj;
       }
     }
