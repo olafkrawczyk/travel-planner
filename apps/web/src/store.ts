@@ -9,6 +9,8 @@ import {
   type CarRental,
   newPlaceId,
   newRentalId,
+  newTripId,
+  parseTrip,
   schemaVersion,
   tryParseHHMM,
 } from "@app/domain";
@@ -16,7 +18,7 @@ import { LocalRepository, DexieMatrixCache, matrixCacheKey, type MatrixCache } f
 import { MemoryGeoCache, PhotonClient, OsrmClient, OverpassClient } from "@app/geo";
 import { apiMatrixCoords, type Edit, type SuggestedBase } from "@app/solver";
 import { applyAutoCluster } from "./clustering";
-import { solverClient } from "./worker/solverClient";
+import { solverClient, type SolveRequest } from "./worker/solverClient";
 import { bridgeLog } from "./worker/log";
 import {
   dateRange,
@@ -269,6 +271,18 @@ let resolveCounter = 0;
 /** Persistent cache for OSRM travel matrices (main thread only — never the worker). */
 const matrixCache: MatrixCache = new DexieMatrixCache();
 
+/** Shared OverpassClient instances per base URL so repeated lookups hit its cache. */
+const overpassClients = new Map<string, OverpassClient>();
+function getOverpassClient(baseUrl: string): OverpassClient {
+  const key = baseUrl.trim().replace(/\/+$/, "");
+  let client = overpassClients.get(key);
+  if (!client) {
+    client = new OverpassClient({ baseUrl: key });
+    overpassClients.set(key, client);
+  }
+  return client;
+}
+
 /** Non-debounced geocoder for one-shot lookups (trip creation). */
 const creationGeo = new PhotonClient({
   cache: new MemoryGeoCache(),
@@ -437,9 +451,24 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
   }
   let active: ActiveSolve | null = null;
 
+  /** Last OSRM matrix resolved on the main thread, for instant reuse across solves/drags. */
+  let lastMatrix: { key: string; durations: number[][]; profile: string } | null = null;
+
+  /** Debounce timer before launching background base-suggestion shadow solves. */
+  const SUGGESTION_DEBOUNCE_MS = 200;
+  let suggestionTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function cancelSuggestionTimer(): void {
+    if (suggestionTimer !== undefined) {
+      clearTimeout(suggestionTimer);
+      suggestionTimer = undefined;
+    }
+  }
+
   /** Invalidate every in-flight solve and drop queued live edits. */
   function invalidateSolves(): void {
     resolveCounter++;
+    cancelSuggestionTimer();
     liveQueue = [];
     active = null;
   }
@@ -456,18 +485,23 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
     return true;
   }
 
-  /** The current call's FINAL result is in: clear `solving`, run suggestions once. */
+  /** The current call's FINAL result is in: clear `solving`, debounce suggestions once. */
   function finishSolve(a: ActiveSolve, final: Itinerary): void {
     set({ solving: false });
     if (!a.suggest) return;
-    solverClient
-      .evaluateBaseSuggestions(a.call, a.trip, final, { seed: 42, budgetMs: 100 })
-      .then((suggestions) => {
-        if (a.call === resolveCounter) set({ suggestedBases: suggestions });
-      })
-      .catch((e) => {
-        bridgeLog("main: evaluateBaseSuggestions error", { error: String(e) });
-      });
+    cancelSuggestionTimer();
+    suggestionTimer = setTimeout(() => {
+      suggestionTimer = undefined;
+      if (a.call !== resolveCounter) return;
+      solverClient
+        .evaluateBaseSuggestions(a.call, a.trip, final, { seed: 42, budgetMs: 100 })
+        .then((suggestions) => {
+          if (a.call === resolveCounter) set({ suggestedBases: suggestions });
+        })
+        .catch((e) => {
+          bridgeLog("main: evaluateBaseSuggestions error", { error: String(e) });
+        });
+    }, SUGGESTION_DEBOUNCE_MS);
   }
 
   /** The OSRM phase for `call` ended without a re-solve (disabled, bailed, failed). */
@@ -499,32 +533,23 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
   }
 
   /**
-   * Cache-first OSRM /table fetch on the main thread, then exactly one
+   * Background OSRM /table fetch after a cache miss, then exactly one
    * follow-up solve with the API matrix. Failures degrade to the heuristic
    * times with a toast — the initial heuristic itinerary is never blocked.
    */
-  async function fetchApiMatrixThenReSolve(call: number, trip: Trip): Promise<void> {
-    const { flags } = get();
-    const baseUrl = flags.osrmBaseUrl.trim();
-    if (!baseUrl) return apiPhaseEnded(call); // disabled → heuristic only, silently
-    const coords = apiMatrixCoords(trip);
-    if (!coords) return apiPhaseEnded(call); // some node has no usable coordinates → heuristic only
-    if (coords.length > flags.osrmMaxNodes) {
-      if (call === resolveCounter) set({ toast: "Routing API unavailable — times are estimates" });
-      return apiPhaseEnded(call);
-    }
+  async function fetchApiMatrixThenReSolve(
+    call: number,
+    trip: Trip,
+    coords: { lat: number; lng: number }[],
+    profile: string,
+    baseUrl: string,
+    key: string,
+  ): Promise<void> {
     try {
-      let durations: number[][];
-      const profile = trip.settings.carOnly ? "driving" : "foot";
-      const key = matrixCacheKey(coords, profile, baseUrl);
-      const cached = await matrixCache.get(key);
-      if (cached) {
-        durations = cached.durations;
-      } else {
-        const client = new OsrmClient({ baseUrl, maxNodes: flags.osrmMaxNodes, profile });
-        durations = await client.fetchTable(coords.map((c) => ({ lat: c.lat, lng: c.lng })));
-        void matrixCache.put({ key, durations, fetchedAt: new Date().toISOString() });
-      }
+      const client = new OsrmClient({ baseUrl, maxNodes: get().flags.osrmMaxNodes, profile });
+      const durations = await client.fetchTable(coords.map((c) => ({ lat: c.lat, lng: c.lng })));
+      lastMatrix = { key, durations, profile };
+      void matrixCache.put({ key, durations, fetchedAt: new Date().toISOString() });
       if (call !== resolveCounter) return; // superseded by a newer solve/edit
       const a = active;
       if (!a || a.call !== call) return;
@@ -543,8 +568,8 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         finishSolve(a, final);
       };
       await solverClient
-        .solve(trip, { seed: 42, budgetMs: get().flags.initialBudgetMs, apiMatrix: durations, apiProfile: profile }, onProgress, onDone)
-        .catch((e) => failSolve(call, e));
+        .solve(trip, { seed: 42, budgetMs: get().flags.initialBudgetMs, apiMatrix: durations, apiProfile: profile }, onProgress)
+        .then(onDone, (e) => failSolve(call, e));
     } catch (e) {
       bridgeLog("main: OSRM matrix unavailable", { error: String(e) });
       if (call === resolveCounter) set({ toast: "Routing API unavailable — times are estimates" });
@@ -594,8 +619,17 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
     if (!currentTrip) return;
 
     const call = ++resolveCounter;
+    cancelSuggestionTimer();
     solverClient.cancelShadowSolves(call);
     const isFull = edit.type === "full" || !itinerary;
+    const baseUrl = flags.osrmBaseUrl.trim();
+    const coords = baseUrl ? apiMatrixCoords(currentTrip) : null;
+    const profile = currentTrip.settings.carOnly ? "driving" : "foot";
+    const tooManyNodes = Boolean(baseUrl && coords && coords.length > flags.osrmMaxNodes);
+    const canUseOsrm = Boolean(baseUrl && coords && !tooManyNodes);
+    const cacheKey = canUseOsrm ? matrixCacheKey(coords!, profile, baseUrl) : null;
+    const memHit = cacheKey && lastMatrix?.key === cacheKey ? lastMatrix : null;
+
     const a: ActiveSolve = {
       call,
       trip: currentTrip,
@@ -603,14 +637,20 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
       // Background shadow solves for base recommendations on full solves only.
       suggest: isFull,
       workerBusy: true,
-      // Bug #5: the estimate is only final when no OSRM re-solve will follow.
-      apiPending: isFull && flags.osrmBaseUrl.trim() !== "",
+      // Bug #5: an OSRM follow-up is only pending when full + OSRM enabled + no in-memory hit.
+      apiPending: isFull && canUseOsrm && !memHit,
       estimateDone: false,
     };
     active = a;
     // This solve covers the trip as it stands right now, so any edits
     // pending before it are no longer "not yet planned".
-    set({ solving: true, dirty: false, pendingChanges: 0, suggestedBases: [] });
+    set({
+      solving: true,
+      dirty: false,
+      pendingChanges: 0,
+      suggestedBases: [],
+      ...(isFull && tooManyNodes ? { toast: "Routing API unavailable — times are estimates" } : {}),
+    });
     bridgeLog("main: requestSolve", { tripId: currentTrip.id, edit: edit.type });
     const onProgress = (partial: Itinerary) => {
       if (call === resolveCounter) set({ itinerary: partial });
@@ -628,24 +668,51 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
       if (a.apiPending) return;
       finishSolve(a, final);
     };
-    if (isFull) {
-      solverClient
-        .solve(currentTrip, { seed: 42, budgetMs: flags.initialBudgetMs }, onProgress, onDone)
-        .catch((e) => failSolve(call, e));
-      // Non-blocking background fetch of the OSRM matrix → one re-solve on arrival.
-      void fetchApiMatrixThenReSolve(call, currentTrip);
-    } else {
-      solverClient
-        .resolve(
-          currentTrip,
-          itinerary,
-          edit,
-          { seed: 42, budgetMs: flags.editBudgetMs },
-          onProgress,
-          onDone,
-        )
-        .catch((e) => failSolve(call, e));
+    if (!isFull) {
+      const req: SolveRequest = {
+        seed: 42,
+        budgetMs: flags.editBudgetMs,
+        ...(memHit ? { apiMatrix: memHit.durations, apiProfile: memHit.profile } : {}),
+      };
+      solverClient.resolve(currentTrip, itinerary, edit, req, onProgress).then(onDone, (e) => failSolve(call, e));
+      return;
     }
+    if (memHit || !canUseOsrm) {
+      const req: SolveRequest = {
+        seed: 42,
+        budgetMs: flags.initialBudgetMs,
+        ...(memHit ? { apiMatrix: memHit.durations, apiProfile: memHit.profile } : {}),
+      };
+      solverClient.solve(currentTrip, req, onProgress).then(onDone, (e) => failSolve(call, e));
+      return;
+    }
+    // In-memory miss with OSRM enabled: check IndexedDB (~1–3 ms) before launching
+    // a heuristic solve so a warm cache runs one OSRM solve instead of 2× back-to-back.
+    void (async () => {
+      let cached: { durations: number[][] } | undefined;
+      try {
+        cached = await matrixCache.get(cacheKey!);
+      } catch {
+        cached = undefined;
+      }
+      if (call !== resolveCounter || active !== a) return;
+      if (cached) {
+        lastMatrix = { key: cacheKey!, durations: cached.durations, profile };
+        a.apiPending = false;
+        solverClient
+          .solve(
+            currentTrip,
+            { seed: 42, budgetMs: get().flags.initialBudgetMs, apiMatrix: cached.durations, apiProfile: profile },
+            onProgress,
+          )
+          .then(onDone, (e) => failSolve(call, e));
+        return;
+      }
+      solverClient
+        .solve(currentTrip, { seed: 42, budgetMs: get().flags.initialBudgetMs }, onProgress)
+        .then(onDone, (e) => failSolve(call, e));
+      void fetchApiMatrixThenReSolve(call, currentTrip, coords!, profile, baseUrl, cacheKey!);
+    })();
   }
 
   let saveIdleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -681,24 +748,45 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
    *  every such save started — a remote update must never land over them. */
   let syncedPersistsInFlight = 0;
   let syncedEditSeq = 0;
+  interface PendingPersist {
+    trip: Trip;
+    resolvers: Array<(res: { rev: number; conflict: boolean } | undefined) => void>;
+    countsForSync: boolean;
+  }
+  const pendingPersists = new Map<string, PendingPersist>();
 
-  async function persist(trip: Trip): Promise<{ rev: number; conflict: boolean } | undefined> {
+  function persist(trip: Trip): Promise<{ rev: number; conflict: boolean } | undefined> {
     const countsForSync = syncTripId !== null && trip.id === syncTripId;
-    if (countsForSync) {
-      syncedPersistsInFlight++;
-      syncedEditSeq++;
+    if (countsForSync) syncedEditSeq++;
+    const existing = pendingPersists.get(trip.id);
+    if (existing) {
+      existing.trip = trip;
+      if (countsForSync && !existing.countsForSync) {
+        existing.countsForSync = true;
+        syncedPersistsInFlight++;
+      }
+      return new Promise((resolve) => existing.resolvers.push(resolve));
     }
+    if (countsForSync) syncedPersistsInFlight++;
+    let entry!: PendingPersist;
+    const promise = new Promise<{ rev: number; conflict: boolean } | undefined>((resolve) => {
+      entry = { trip, resolvers: [resolve], countsForSync };
+    });
+    pendingPersists.set(trip.id, entry);
+
     const p = persistPromise.then(async () => {
+      pendingPersists.delete(trip.id);
+      const latestTrip = entry.trip;
       set({ saveState: "saving" });
       try {
-      const isCurrent = get().currentTrip?.id === trip.id;
+      const isCurrent = get().currentTrip?.id === latestTrip.id;
       const expectedRev = isCurrent ? (get().currentTripRev ?? undefined) : undefined;
-      const result = await get().repo.put(trip, expectedRev);
+      const result = await get().repo.put(latestTrip, expectedRev);
       set((s) => ({
         saveState: "saved",
         savedAt: new Date().toISOString(),
         saveError: null,
-        currentTripRev: s.currentTrip?.id === trip.id ? result.rev : s.currentTripRev,
+        currentTripRev: s.currentTrip?.id === latestTrip.id ? result.rev : s.currentTripRev,
       }));
       if (result.conflict) {
         set({
@@ -709,7 +797,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
       clearTimeout(saveIdleTimer);
       saveIdleTimer = setTimeout(() => set({ saveState: "idle" }), 2000);
       // Live share: every saved edit of the open shared trip goes to the server.
-      if (sync && syncTripId === trip.id) sync.localSaved(trip);
+      if (sync && syncTripId === latestTrip.id) sync.localSaved(latestTrip);
       return result;
     } catch (e) {
       clearTimeout(saveIdleTimer); // stay in "error" — do not time out back to "idle"
@@ -723,10 +811,12 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
       return undefined;
     }
   });
-  persistPromise = p.catch(() => {}) as any;
-  if (countsForSync) void p.finally(() => syncedPersistsInFlight--).catch(() => {});
-  return p;
-}
+    persistPromise = p.then((res) => {
+      if (entry.countsForSync) syncedPersistsInFlight--;
+      for (const resolve of entry.resolvers) resolve(res);
+    }, () => {});
+    return promise;
+  }
 
   // ---- live share sync ----------------------------------------------------
 
@@ -1076,7 +1166,11 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         }
         let trip: Trip;
         try {
-          trip = await repo.importJson(JSON.stringify(got.trip));
+          if (!got.trip || typeof got.trip !== "object" || Array.isArray(got.trip)) {
+            throw new Error("invalid trip data");
+          }
+          trip = parseTrip({ ...(got.trip as Record<string, unknown>), id: newTripId() });
+          await repo.put(trip);
           await repo.linkShare(trip.id, shareId, got.rev);
         } catch (e) {
           set({ toast: `Could not open the shared trip — invalid trip data (${e instanceof Error ? e.message : String(e)}).` });
@@ -1149,9 +1243,9 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         if (LIVE_EDITS.has(e.type)) requestSolve(get().dirty ? { type: "full" } : e);
         return;
       }
-      const next = produce(changed, (draft) => {
-        draft.updatedAt = new Date().toISOString();
-      });
+      cancelSuggestionTimer();
+      const next: Trip = { ...changed, updatedAt: new Date().toISOString() };
+      const isLive = LIVE_EDITS.has(e.type);
       set((s) => ({
         past: [...s.past.slice(-49), currentTrip],
         future: [],
@@ -1159,16 +1253,15 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         trips: s.trips.some((t) => t.id === next.id)
           ? s.trips.map((t) => (t.id === next.id ? next : t))
           : [next, ...s.trips],
+        ...(isLive ? {} : { dirty: true, pendingChanges: s.pendingChanges + 1 }),
       }));
       void persist(next);
-      if (LIVE_EDITS.has(e.type)) {
+      if (isLive) {
         // The itinerary already reflects everything up to this point unless
         // the trip is dirty — in which case an incremental resolve would run
         // against an itinerary that predates the pending edits, so fall back
         // to a full solve (which also clears the dirty state).
         requestSolve(get().dirty ? { type: "full" } : e);
-      } else {
-        set((s) => ({ dirty: true, pendingChanges: s.pendingChanges + 1 }));
       }
     },
 
@@ -1321,7 +1414,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
       const tripId = currentTrip.id;
       void (async () => {
         try {
-          const client = new OverpassClient({ baseUrl: flags.overpassBaseUrl });
+          const client = getOverpassClient(flags.overpassBaseUrl);
           const tags = await client.fetchOsmTags(place.osmId!);
           const expr = tags?.opening_hours;
           if (!expr) return; // no tag / missing element → leave as always open

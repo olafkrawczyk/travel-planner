@@ -74,8 +74,34 @@ export class TripSync {
   private reconnectDelay = RECONNECT_MIN_MS;
   private watchdog: ReturnType<typeof setTimeout> | null = null;
   private status: SyncStatus | null = null;
+  private listeningNetwork = false;
 
   constructor(private deps: TripSyncDeps) {}
+
+  private clearConnection(): void {
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    if (this.watchdog) { clearTimeout(this.watchdog); this.watchdog = null; }
+    this.es?.close();
+    this.es = null;
+  }
+
+  private readonly handleOffline = (): void => {
+    if (!this.active) return;
+    this.clearConnection();
+    if (!this.outdated) this.setStatus("offline");
+  };
+
+  private readonly handleOnline = (): void => {
+    if (!this.active) return;
+    this.reconnectDelay = RECONNECT_MIN_MS;
+    this.clearConnection();
+    if (!this.outdated) this.setStatus("syncing");
+    this.open();
+  };
+
+  private isBrowserOffline(): boolean {
+    return typeof navigator !== "undefined" && navigator.onLine === false;
+  }
 
   start(localId: string, shareId: string): void {
     this.stop();
@@ -83,15 +109,30 @@ export class TripSync {
     this.shareId = shareId;
     this.active = true;
     this.outdated = false;
+    this.reconnectDelay = RECONNECT_MIN_MS;
     this.ready = this.deps.repo.getSyncMeta(localId).then((m) => {
       this.remoteRev = Math.max(this.remoteRev, m?.remoteRev ?? 0);
     });
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("online", this.handleOnline);
+      window.addEventListener("offline", this.handleOffline);
+      this.listeningNetwork = true;
+    }
+    if (this.isBrowserOffline()) {
+      this.setStatus("offline");
+      return;
+    }
     this.setStatus("syncing");
     this.open();
   }
 
   stop(): void {
     this.active = false;
+    if (this.listeningNetwork && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("online", this.handleOnline);
+      window.removeEventListener("offline", this.handleOffline);
+    }
+    this.listeningNetwork = false;
     this.es?.close();
     this.es = null;
     for (const t of [this.flushTimer, this.retryTimer, this.reconnectTimer, this.watchdog]) if (t) clearTimeout(t);
@@ -218,7 +259,7 @@ export class TripSync {
       if (!this.outdated) this.setStatus("offline");
       // EventSource retries by itself on network drops, but gives up for good
       // on a non-200 answer (e.g. nginx 502 while the api restarts).
-      if (es.readyState === 2) {
+      if (es.readyState === 2 && !this.isBrowserOffline()) {
         this.scheduleReconnect();
         void this.checkStillShared();
       }
@@ -228,9 +269,15 @@ export class TripSync {
   /** The stream was refused for good: if the share expired (404), unlink it
    *  instead of retrying and showing "offline" forever. */
   private async checkStillShared(): Promise<void> {
+    if (this.isBrowserOffline()) return;
     const session = this.localId;
     try {
-      await this.deps.api.get(this.shareId);
+      if (this.deps.api.exists) {
+        const ok = await this.deps.api.exists(this.shareId);
+        if (!ok && this.active && session === this.localId) await this.unlink();
+      } else {
+        await this.deps.api.get(this.shareId);
+      }
     } catch (e) {
       if (this.active && session === this.localId && e instanceof ApiError && e.status === 404) await this.unlink();
     }
@@ -249,7 +296,7 @@ export class TripSync {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectTimer) return;
+    if (this.reconnectTimer || this.isBrowserOffline()) return;
     const delay = this.reconnectDelay;
     this.reconnectDelay = Math.min(this.reconnectDelay * 2, RECONNECT_MAX_MS);
     this.reconnectTimer = setTimeout(() => {
@@ -300,8 +347,9 @@ export class TripSync {
   }
 
   private async onUpdate(data: string | undefined): Promise<void> {
-    if (!this.active) return;
+    if (!this.active || this.outdated || this.hasLocalWork()) return;
     await this.ready;
+    if (!this.active || this.outdated || this.hasLocalWork()) return;
     const msg = parse<{ rev: number; trip: unknown; clientId: string }>(data);
     if (!msg || msg.clientId === this.deps.clientId) return;
     await this.applyInbound(msg.rev, msg.trip);

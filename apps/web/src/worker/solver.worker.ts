@@ -62,11 +62,13 @@ let logging = false;
 let activeShadowJobId = 0;
 
 /**
- * Freeze a structured clone so the solver receives an immutable snapshot.
- * Comlink already transferred a copy, so freezing here never touches
- * main-thread state.
+ * In dev builds, deeply freeze inputs so accidental solver mutations fail loud.
+ * Comlink already structured-clones arguments across `postMessage`, so no extra
+ * `structuredClone` is needed; production skips freezing to avoid V8 frozen-
+ * property read penalties.
  */
 function freezeSnapshot<T>(value: T): T {
+  if (!import.meta.env?.DEV) return value;
   if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
     for (const key of Object.keys(value as object)) {
       freezeSnapshot((value as Record<string, unknown>)[key]);
@@ -74,10 +76,6 @@ function freezeSnapshot<T>(value: T): T {
     Object.freeze(value);
   }
   return value;
-}
-
-function clone<T>(value: T): T {
-  return freezeSnapshot(structuredClone(value));
 }
 
 const api: SolveApi = {
@@ -94,7 +92,7 @@ const api: SolveApi = {
       });
     }
     try {
-      const frozen = clone(trip);
+      const frozen = freezeSnapshot(trip);
       const result = solveTrip({
         trip: frozen,
         seed: req.seed ?? 42,
@@ -132,8 +130,8 @@ const api: SolveApi = {
       });
     }
     try {
-      const frozen = clone(trip);
-      const frozenPrev = clone(previous);
+      const frozen = freezeSnapshot(trip);
+      const frozenPrev = freezeSnapshot(previous);
       const result = resolveTrip({
         trip: frozen,
         previous: frozenPrev,
@@ -176,8 +174,8 @@ const api: SolveApi = {
       });
     }
     try {
-      const frozenTrip = clone(trip);
-      const frozenItin = clone(baselineItinerary);
+      const frozenTrip = freezeSnapshot(trip);
+      const frozenItin = freezeSnapshot(baselineItinerary);
       const signal = {
         get aborted() {
           return activeShadowJobId !== jobId;

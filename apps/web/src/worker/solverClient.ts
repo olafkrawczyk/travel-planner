@@ -204,10 +204,18 @@ Comlink.transferHandlers.set("proxy", releasingProxyHandler);
  * enforces that at the type level, so wrapping unconditionally here makes
  * the collision actually impossible rather than merely unobserved today.
  */
+interface CallState {
+  settled: boolean;
+}
+
 function freshCallback(
   fn: (itinerary: Itinerary) => void,
+  state?: CallState,
 ): (itinerary: Itinerary) => void {
-  return (itinerary) => fn(itinerary);
+  return (itinerary) => {
+    if (state?.settled) return;
+    fn(itinerary);
+  };
 }
 
 /**
@@ -219,7 +227,10 @@ function freshCallback(
  * `onDone` returns. With no `onDone` supplied there's nothing to wait for,
  * so `fired` resolves immediately.
  */
-function instrumentDone(onDone: ((itinerary: Itinerary) => void) | undefined): {
+function instrumentDone(
+  onDone: ((itinerary: Itinerary) => void) | undefined,
+  state?: CallState,
+): {
   proxied: ((itinerary: Itinerary) => void) | undefined;
   fired: Promise<void>;
 } {
@@ -229,6 +240,7 @@ function instrumentDone(onDone: ((itinerary: Itinerary) => void) | undefined): {
     resolveFired = resolve;
   });
   const proxied = (itinerary: Itinerary) => {
+    if (state) state.settled = true;
     try {
       onDone(itinerary);
     } finally {
@@ -245,14 +257,15 @@ function instrumentDone(onDone: ((itinerary: Itinerary) => void) | undefined): {
 function proxyCallbacks(
   onProgress: ((itinerary: Itinerary) => void) | undefined,
   onDone: ((itinerary: Itinerary) => void) | undefined,
+  state?: CallState,
 ): {
   progress: ((itinerary: Itinerary) => void) | undefined;
   done: ((itinerary: Itinerary) => void) | undefined;
   doneFired: Promise<void>;
 } {
-  const { proxied: instrumentedDone, fired: doneFired } = instrumentDone(onDone);
+  const { proxied: instrumentedDone, fired: doneFired } = instrumentDone(onDone, state);
   return {
-    progress: onProgress ? Comlink.proxy(freshCallback(onProgress)) : undefined,
+    progress: onProgress ? Comlink.proxy(freshCallback(onProgress, state)) : undefined,
     done: instrumentedDone ? Comlink.proxy(instrumentedDone) : undefined,
     doneFired,
   };
@@ -309,8 +322,12 @@ async function scheduleRelease(
   done: ((itinerary: Itinerary) => void) | undefined,
 ): Promise<void> {
   await outer.catch(() => {});
-  await Promise.race([doneFired, delay(RELEASE_FALLBACK_MS)]);
+  if (done) await Promise.race([doneFired, delay(RELEASE_FALLBACK_MS)]);
   releaseCallbacks(progress, done);
+}
+
+function markSettled<T>(call: Promise<T>, state: CallState): Promise<T> {
+  return call.finally(() => { state.settled = true; });
 }
 
 export const solverClient = {
@@ -337,9 +354,10 @@ export const solverClient = {
           : new Error("Solver worker is unavailable — it failed to start."),
       );
     }
-    const { progress, done, doneFired } = proxyCallbacks(onProgress, onDone);
+    const callState: CallState = { settled: false };
+    const { progress, done, doneFired } = proxyCallbacks(onProgress, onDone, callState);
     try {
-      const call = guardCall(r.solve(trip, req, progress, done));
+      const call = markSettled(guardCall(r.solve(trip, req, progress, done)), callState);
       void scheduleRelease(call, doneFired, progress, done);
       return call;
     } catch (e) {
@@ -377,9 +395,10 @@ export const solverClient = {
           : new Error("Solver worker is unavailable — it failed to start."),
       );
     }
-    const { progress, done, doneFired } = proxyCallbacks(onProgress, onDone);
+    const callState: CallState = { settled: false };
+    const { progress, done, doneFired } = proxyCallbacks(onProgress, onDone, callState);
     try {
-      const call = guardCall(r.resolve(trip, previous, edit, req, progress, done));
+      const call = markSettled(guardCall(r.resolve(trip, previous, edit, req, progress, done)), callState);
       void scheduleRelease(call, doneFired, progress, done);
       return call;
     } catch (e) {
