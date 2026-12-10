@@ -1,5 +1,5 @@
-import type { CSSProperties } from "react";
-import type { Mode, Place, Trip } from "@app/domain";
+import { memo, type CSSProperties } from "react";
+import type { Mode, Place } from "@app/domain";
 import { dayColor } from "../../store";
 import { navigateUrl, type PeekState } from "../../phone/peek";
 
@@ -21,20 +21,22 @@ function dayStartLine(dayIndex: number, start: string, firstPlace: Place | undef
  * (see `computePeek`): the next not-yet-visited stop of today with a
  * Navigate link, the selected day's start, "all done", or a prompt to plan.
  */
-export function PeekCard({
+export const PeekCard = memo(function PeekCard({
   peek,
-  trip,
+  placeById,
+  carOnly,
   dayIndex,
   solving,
   onRegenerate,
 }: {
   peek: PeekState;
-  trip: Trip;
+  placeById: ReadonlyMap<string, Place>;
+  carOnly: boolean;
   dayIndex: number;
   solving: boolean;
   onRegenerate: () => void;
 }) {
-  const placeById = (id: string | null) => (id ? trip.places.find((p) => p.id === id) : undefined);
+  const placeOf = (id: string | null) => (id ? placeById.get(id) : undefined);
 
   switch (peek.kind) {
     case "needsPlan":
@@ -49,7 +51,7 @@ export function PeekCard({
     case "notToday":
       return (
         <div className="peek-card">
-          <span className="peek-text">{dayStartLine(peek.dayIndex, peek.start, placeById(peek.firstPlaceId))}</span>
+          <span className="peek-text">{dayStartLine(peek.dayIndex, peek.start, placeOf(peek.firstPlaceId))}</span>
         </div>
       );
     case "allDone": {
@@ -58,14 +60,14 @@ export function PeekCard({
         <div className="peek-card peek-all-done">
           <span className="peek-title">All done for today</span>
           {t && (
-            <span className="peek-text">Tomorrow: {dayStartLine(t.dayIndex, t.start, placeById(t.firstPlaceId))}</span>
+            <span className="peek-text">Tomorrow: {dayStartLine(t.dayIndex, t.start, placeOf(t.firstPlaceId))}</span>
           )}
         </div>
       );
     }
     case "next": {
-      const place = placeById(peek.stop.placeId);
-      const mode: Mode = peek.legIn?.mode ?? (trip.settings.carOnly ? "car" : "transit");
+      const place = placeOf(peek.stop.placeId);
+      const mode: Mode = peek.legIn?.mode ?? (carOnly ? "car" : "transit");
       return (
         <div className="peek-card peek-next">
           <span className="peek-eyebrow">Next up</span>
@@ -96,4 +98,4 @@ export function PeekCard({
       );
     }
   }
-}
+});

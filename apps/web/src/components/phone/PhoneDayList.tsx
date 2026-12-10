@@ -1,7 +1,6 @@
-import { useState, type CSSProperties } from "react";
+import { memo, useCallback, useState, type CSSProperties } from "react";
+import type { Place } from "@app/domain";
 import { useStore, dayColor } from "../../store";
-import { computePeek, localTodayIso } from "../../phone/peek";
-import { isVisited } from "../../visited";
 import { gmapsLink } from "../DaySettings";
 import { unscheduledCopy } from "../UnscheduledTray";
 import { ActionSheet } from "./ActionSheet";
@@ -69,36 +68,41 @@ type Selected = { placeId: string; dayIndex: number | null } | null;
  * leg rows, and a collapsible "Not scheduled" section. Tapping a stop or an
  * unscheduled place opens its details sheet.
  */
-export function PhoneDayList({
+export const PhoneDayList = memo(function PhoneDayList({
   dayIndex,
+  nextStopIndex,
+  placeById,
+  visitedSet,
   onOpenDaySettings,
   onEditPlace,
 }: {
   dayIndex: number;
+  nextStopIndex: number;
+  placeById: ReadonlyMap<string, Place>;
+  visitedSet: ReadonlySet<string>;
   onOpenDaySettings: (dayIndex: number) => void;
   onEditPlace: (placeId: string) => void;
 }) {
-  const trip = useStore((s) => s.currentTrip);
+  const day = useStore((s) => s.currentTrip?.days[dayIndex]);
   const itinerary = useStore((s) => s.itinerary);
-  const dirty = useStore((s) => s.dirty);
-  const hiddenDays = useStore((s) => s.hiddenDays);
+  const hidden = useStore((s) => {
+    const d = s.currentTrip?.days[dayIndex];
+    return d ? s.hiddenDays.has(d.id) : false;
+  });
   const mutateTrip = useStore((s) => s.mutateTrip);
   const toggleVisited = useStore((s) => s.toggleVisited);
   const toggleDayHidden = useStore((s) => s.toggleDayHidden);
   const [menuOpen, setMenuOpen] = useState(false);
   const [unscheduledOpen, setUnscheduledOpen] = useState(false);
   const [selected, setSelected] = useState<Selected>(null);
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
+  const closeSelected = useCallback(() => setSelected(null), []);
 
-  const day = trip?.days[dayIndex];
-  if (!trip || !day) return null;
+  if (!day) return null;
   const plan = itinerary?.days.find((d) => d.dayId === day.id);
-  const peek = computePeek({ trip, itinerary, dayIndex, todayIso: localTodayIso(), dirty });
-  const nextIndex = peek.kind === "next" ? peek.stopIndex : -1;
   const locked = day.locked ?? false;
-  const hidden = hiddenDays.has(day.id);
   const color = dayColor(dayIndex);
-  const placeOf = (id: string) => trip.places.find((p) => p.id === id);
-  const unscheduled = (itinerary?.unscheduled ?? []).filter((u) => placeOf(u.placeId));
+  const unscheduled = (itinerary?.unscheduled ?? []).filter((u) => placeById.has(u.placeId));
 
   function closeMenuThen(fn: () => void) {
     return () => {
@@ -140,14 +144,14 @@ export function PhoneDayList({
       ) : (
         <ol className="phone-stops">
           {plan.stops.map((stop, i) => {
-            const place = placeOf(stop.placeId);
+            const place = placeById.get(stop.placeId);
             // Removed since the last solve: drop the row (numbers stay i + 1,
             // matching the map's markers until the next regenerate).
             if (!place) return null;
             const name = place.name;
-            const done = isVisited(trip, stop.placeId);
+            const done = visitedSet.has(stop.placeId);
             const leg = i > 0 ? plan.legs[i] : undefined;
-            const legFrom = leg && placeOf(leg.fromId);
+            const legFrom = leg && placeById.get(leg.fromId);
             return (
               <li key={stop.placeId} className="phone-stop-group">
                 {leg && legFrom && (
@@ -166,7 +170,7 @@ export function PhoneDayList({
                     </a>
                   </div>
                 )}
-                <div className={"phone-stop" + (done ? " done" : "") + (i === nextIndex ? " next" : "")}>
+                <div className={"phone-stop" + (done ? " done" : "") + (i === nextStopIndex ? " next" : "")}>
                   <button
                     type="button"
                     className="phone-stop-check"
@@ -215,7 +219,7 @@ export function PhoneDayList({
                     className="phone-unscheduled-item"
                     onClick={() => setSelected({ placeId: u.placeId, dayIndex: null })}
                   >
-                    <span className="phone-stop-name">{placeOf(u.placeId)!.name}</span>
+                    <span className="phone-stop-name">{placeById.get(u.placeId)!.name}</span>
                     <span className="phone-unscheduled-why">{unscheduledCopy(u.reason, u.explanation).why}</span>
                   </button>
                 </li>
@@ -225,34 +229,40 @@ export function PhoneDayList({
         </section>
       )}
 
-      <ActionSheet open={menuOpen} onClose={() => setMenuOpen(false)} title={`Day ${dayIndex + 1} · ${day.date}`}>
-        <button
-          type="button"
-          className="action-sheet-item"
-          onClick={closeMenuThen(() =>
-            mutateTrip((draft) => {
-              draft.days[dayIndex]!.locked = !locked;
-            }),
-          )}
-        >
-          {locked ? "Unlock day" : "Lock day"}
-        </button>
-        <button type="button" className="action-sheet-item" onClick={closeMenuThen(() => toggleDayHidden(day.id))}>
-          {hidden ? "Show on map" : "Hide on map"}
-        </button>
-        <button type="button" className="action-sheet-item" onClick={closeMenuThen(() => onOpenDaySettings(dayIndex))}>
-          Day settings
-          <ChevronRightIcon />
-        </button>
+      <ActionSheet open={menuOpen} onClose={closeMenu} title={`Day ${dayIndex + 1} · ${day.date}`}>
+        {menuOpen && (
+          <>
+            <button
+              type="button"
+              className="action-sheet-item"
+              onClick={closeMenuThen(() =>
+                mutateTrip((draft) => {
+                  draft.days[dayIndex]!.locked = !locked;
+                }),
+              )}
+            >
+              {locked ? "Unlock day" : "Lock day"}
+            </button>
+            <button type="button" className="action-sheet-item" onClick={closeMenuThen(() => toggleDayHidden(day.id))}>
+              {hidden ? "Show on map" : "Hide on map"}
+            </button>
+            <button type="button" className="action-sheet-item" onClick={closeMenuThen(() => onOpenDaySettings(dayIndex))}>
+              Day settings
+              <ChevronRightIcon />
+            </button>
+          </>
+        )}
       </ActionSheet>
 
-      <StopDetails
-        placeId={selected?.placeId ?? null}
-        dayIndex={selected?.dayIndex ?? null}
-        fallbackDate={day.date}
-        onClose={() => setSelected(null)}
-        onEditPlace={onEditPlace}
-      />
+      {selected && (
+        <StopDetails
+          placeId={selected.placeId}
+          dayIndex={selected.dayIndex}
+          fallbackDate={day.date}
+          onClose={closeSelected}
+          onEditPlace={onEditPlace}
+        />
+      )}
     </div>
   );
-}
+});
