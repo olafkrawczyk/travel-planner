@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { Itinerary, Place, UnscheduledReason } from "@app/domain";
 import { useStore } from "../store";
 
@@ -15,10 +15,6 @@ import { useStore } from "../store";
  */
 
 const PRIORITY_LABEL: Record<1 | 2 | 3, string> = { 1: "must", 2: "want", 3: "nice" };
-
-function placeOf(places: Place[], id: string): Place | undefined {
-  return places.find((p) => p.id === id);
-}
 
 /** Plain-language "why" + "what to do" for one unscheduled place. */
 export interface UnscheduledCopy {
@@ -142,7 +138,15 @@ export function forcePreviewMessage(dayNumber: number, preview: ForcePreview): s
   return `Day ${dayNumber} would have about ${preview.slackAfterMin} min free after dwell time (travel not counted yet).`;
 }
 
-export function UnscheduledTray({ itinerary, trip }: { itinerary: Itinerary; trip: NonNullable<ReturnType<typeof useStore.getState>["currentTrip"]> }) {
+export const UnscheduledTray = memo(function UnscheduledTray({
+  itinerary,
+  trip,
+  placeById,
+}: {
+  itinerary: Itinerary;
+  trip: NonNullable<ReturnType<typeof useStore.getState>["currentTrip"]>;
+  placeById: ReadonlyMap<string, Place>;
+}) {
   const openPlaceEditor = useStore((s) => s.openPlaceEditor);
   const hasPlaces = trip.places.some((p) => p.category !== "hotel");
   if (itinerary.unscheduled.length === 0) {
@@ -162,7 +166,7 @@ export function UnscheduledTray({ itinerary, trip }: { itinerary: Itinerary; tri
       <h3>Couldn’t fit</h3>
       <ul>
         {itinerary.unscheduled.map(({ placeId, reason, explanation }) => {
-          const p = placeOf(trip.places, placeId);
+          const p = placeById.get(placeId);
           const copy = unscheduledCopy(reason, explanation);
           const badge = reasonBadge(reason);
           return (
@@ -185,7 +189,7 @@ export function UnscheduledTray({ itinerary, trip }: { itinerary: Itinerary; tri
       </ul>
     </div>
   );
-}
+});
 
 /** Quick fixes for one unscheduled place: day-select + Force (with an
  *  up-front cost preview, P0 #2 — see `previewForceInsert`), Raise to must. */

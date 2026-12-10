@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from "react";
+import { memo, useMemo, useState, type CSSProperties } from "react";
 import type { CarRental, Place } from "@app/domain";
 import { staysFor, useStore, type Stay } from "../store";
 import { nightsRange, withCheckIn, withHotel, withNights, withoutStay, withSplitAt } from "../stays";
@@ -6,7 +6,6 @@ import {
   formatRentalDates,
   isDateCoveredByRental,
   isRentalOutOfRange,
-  validateRental,
 } from "../rentals";
 
 /**
@@ -194,7 +193,7 @@ function ChevronIcon({ open, className }: { open: boolean; className?: string })
  * one. Adding a stay splits coverage at a chosen day; removing one lets the
  * previous stay absorb its nights.
  */
-export function StaysPanel() {
+export const StaysPanel = memo(function StaysPanel() {
   const trip = useStore((s) => s.currentTrip);
   const setStays = useStore((s) => s.setStays);
   const addHotelForStay = useStore((s) => s.addHotelForStay);
@@ -204,10 +203,19 @@ export function StaysPanel() {
   const dismissSuggestedBase = useStore((s) => s.dismissSuggestedBase);
   const [open, setOpen] = useState(true);
   const [hotelChangeDay, setHotelChangeDay] = useState<string>("");
+
+  const placeById = useMemo(
+    () => new Map((trip?.places ?? []).map((p) => [p.id, p])),
+    [trip?.places],
+  );
+  const hotels = useMemo(
+    () => (trip?.places ?? []).filter((p) => p.category === "hotel"),
+    [trip?.places],
+  );
+  const stays = useMemo(() => (trip ? staysFor(trip) : []), [trip?.days]);
+
   if (!trip) return null;
 
-  const hotels = trip.places.filter((p) => p.category === "hotel");
-  const stays = staysFor(trip);
   const days = trip.days.length;
   const dateOf = (idx: number) => trip.days[idx]?.date;
 
@@ -291,10 +299,10 @@ export function StaysPanel() {
               No hotels yet — use “+ New hotel” in a stay row below, or mark any place as “This is a hotel” in its editor.
             </p>
           )}
-          <CoverageBar stays={stays} places={trip.places} days={days} />
+          <CoverageBar stays={stays} placeById={placeById} days={days} />
           <ul className="stays-list">
             {stays.map((stay, i) => {
-              const hotel = trip.places.find((p) => p.id === stay.hotelId);
+              const hotel = placeById.get(stay.hotelId);
               const minCheckIn = i === 0 ? 0 : stays[i - 1]!.checkInDayIdx + 1;
               // Mirror withCheckIn's own clamp bound exactly: a day at or past
               // the next stay's check-in is not honoured verbatim, it gets
@@ -459,7 +467,7 @@ export function StaysPanel() {
       )}
     </section>
   );
-}
+});
 
 /**
  * Car rental editor: a date-range picker restricted to trip dates, a
@@ -471,7 +479,6 @@ export function StaysPanel() {
  */
 function RentalsSection({ trip }: { trip: NonNullable<ReturnType<typeof useStore.getState>["currentTrip"]> }) {
   const addCarRental = useStore((s) => s.addCarRental);
-  const updateCarRental = useStore((s) => s.updateCarRental);
   const deleteCarRental = useStore((s) => s.deleteCarRental);
   const [newStart, setNewStart] = useState("");
   const [newEnd, setNewEnd] = useState("");
@@ -481,15 +488,6 @@ function RentalsSection({ trip }: { trip: NonNullable<ReturnType<typeof useStore
   const days = trip.days;
   const minDate = days[0]?.date ?? "";
   const maxDate = days[days.length - 1]?.date ?? "";
-
-  // Days already covered by another rental — disabled in the date pickers,
-  // per the calendar-style-range-picker requirement.
-  const coveredDates = new Set<string>();
-  for (const r of rentals) {
-    for (const d of days) {
-      if (r.startDate <= d.date && d.date <= r.endDate) coveredDates.add(d.date);
-    }
-  }
 
   function handleAdd() {
     setFormError(null);
@@ -514,12 +512,13 @@ function RentalsSection({ trip }: { trip: NonNullable<ReturnType<typeof useStore
         <ul className="rentals-list">
           {rentals.map((r) => {
             const outOfRange = isRentalOutOfRange(r, days);
+            const dateLabel = formatRentalDates(r, days);
             return (
               <li key={r.id} className="rental-row">
                 <span className="rental-icon" aria-hidden="true">
                   <CarIcon />
                 </span>
-                <span className="rental-dates">{formatRentalDates(r, days)}</span>
+                <span className="rental-dates">{dateLabel}</span>
                 {outOfRange && (
                   <span
                     className="badge badge-warning"
@@ -532,7 +531,7 @@ function RentalsSection({ trip }: { trip: NonNullable<ReturnType<typeof useStore
                   type="button"
                   className="icon-btn rental-remove-btn"
                   title="Remove this rental"
-                  aria-label={`Remove rental ${formatRentalDates(r, days)}`}
+                  aria-label={`Remove rental ${dateLabel}`}
                   onClick={() => deleteCarRental(r.id)}
                 >
                   <CloseIcon />
@@ -675,22 +674,32 @@ function NightsInput({
 /** Horizontal coverage row: one entry per stay, sized by nights, with
  *  ink-on-surface and hairline rules matching the timetable theme.
  *  Neutral styling ensures the hotel bar is never mistaken for an error. */
-function CoverageBar({ stays, places, days }: { stays: Stay[]; places: Place[]; days: number }) {
-  const nameOf = (id: string) => places.find((p) => p.id === id)?.name ?? id;
+function CoverageBar({
+  stays,
+  placeById,
+  days,
+}: {
+  stays: Stay[];
+  placeById: ReadonlyMap<string, Place>;
+  days: number;
+}) {
   return (
     <div className="stays-coverage" role="img" aria-label="Stays coverage across the trip days">
-      {stays.map((s, i) => (
-        <div
-          key={`${s.checkInDayIdx}-${s.hotelId}`}
-          className="stays-coverage-seg"
-          style={{ flexGrow: s.nights } as CSSProperties}
-          title={`Day ${s.checkInDayIdx + 1}: check in at ${nameOf(s.hotelId)} for ${s.nights} night${s.nights === 1 ? "" : "s"}`}
-        >
-          {i > 0 && <span className="checkin-mark" title={`Check-in: day ${s.checkInDayIdx + 1}`} />}
-          <span className="seg-label">{nameOf(s.hotelId)}</span>
-          <span className="seg-nights tnum">{s.nights}n</span>
-        </div>
-      ))}
+      {stays.map((s, i) => {
+        const name = placeById.get(s.hotelId)?.name ?? s.hotelId;
+        return (
+          <div
+            key={`${s.checkInDayIdx}-${s.hotelId}`}
+            className="stays-coverage-seg"
+            style={{ flexGrow: s.nights } as CSSProperties}
+            title={`Day ${s.checkInDayIdx + 1}: check in at ${name} for ${s.nights} night${s.nights === 1 ? "" : "s"}`}
+          >
+            {i > 0 && <span className="checkin-mark" title={`Check-in: day ${s.checkInDayIdx + 1}`} />}
+            <span className="seg-label">{name}</span>
+            <span className="seg-nights tnum">{s.nights}n</span>
+          </div>
+        );
+      })}
       {days === 0 && <span className="hint">No days</span>}
     </div>
   );

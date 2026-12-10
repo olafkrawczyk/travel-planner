@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type { DayPattern, TimeWindow, Weekday, WeeklyPattern } from "@app/domain";
 import { OverpassClient, type WeeklyProposal } from "@app/geo";
 import { WEEKDAY_LABELS, WEEKDAY_ORDER } from "./OpeningHoursEditor";
@@ -118,7 +118,7 @@ const FAILURE_COPY = {
  * effect (satisfies the "OSM proposal discarded leaves existing hours
  * untouched" spec scenario).
  */
-export function OpeningHoursOsmReview({
+export const OpeningHoursOsmReview = memo(function OpeningHoursOsmReview({
   osmId,
   days,
   timezone,
@@ -182,7 +182,10 @@ export function OpeningHoursOsmReview({
     setProposal(null);
   }
 
-  const diff = proposal ? diffOpeningHoursProposal(proposal, current) : null;
+  const diff = useMemo(
+    () => (proposal ? diffOpeningHoursProposal(proposal, current) : null),
+    [proposal, current],
+  );
 
   return (
     <div className="oh-osm">
@@ -238,4 +241,4 @@ export function OpeningHoursOsmReview({
       )}
     </div>
   );
-}
+});

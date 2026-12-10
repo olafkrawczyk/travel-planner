@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { DayPattern, Place, TimeWindow, Weekday, WeeklyPattern } from "@app/domain";
 import { openingHoursState, weekdayOf } from "@app/domain";
 
@@ -441,7 +441,7 @@ function ExceptionsSection({
  * on Save. The OSM-fetch/review flow is a separate component
  * (`OpeningHoursOsmReview`) rendered alongside this one by the caller.
  */
-export function OpeningHoursEditor({
+export const OpeningHoursEditor = memo(function OpeningHoursEditor({
   state,
   onChange,
   days,
@@ -536,6 +536,6 @@ export function OpeningHoursEditor({
       )}
     </div>
   );
-}
+});
 
 export { TimezoneNote };

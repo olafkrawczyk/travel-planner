@@ -27,10 +27,14 @@ const ZERO_OK: ReadonlySet<keyof Flags> = new Set<keyof Flags>([
  */
 export function DevPanel() {
   const open = useStore((s) => s.devPanelOpen);
+  if (!open) return null;
+  return <DevPanelInner />;
+}
+
+function DevPanelInner() {
   const flags = useStore((s) => s.flags);
   const updateFlags = useStore((s) => s.updateFlags);
   const toggleDevPanel = useStore((s) => s.toggleDevPanel);
-  if (!open) return null;
 
   const num = (key: keyof Flags, label: string, step = 0.1) => (
     <label key={key}>
@@ -87,11 +91,13 @@ export function DevPanel() {
       <div className="row">
         <label>
           OSRM base URL (empty = disabled — walking times use the heuristic only)
-          <input
+          <DebouncedInput
             type="text"
             value={flags.osrmBaseUrl}
             placeholder="e.g. a self-hosted OSRM URL — NOT the public demo"
-            onChange={(e) => updateFlags({ osrmBaseUrl: e.target.value } as Partial<Flags>)}
+            onCommit={(v) => {
+              if (v !== flags.osrmBaseUrl) updateFlags({ osrmBaseUrl: v } as Partial<Flags>);
+            }}
           />
           <span className="hint">
             Must be a server that actually serves the "foot" profile this app requests. The
@@ -105,11 +111,13 @@ export function DevPanel() {
       <div className="row">
         <label>
           Overpass base URL
-          <input
+          <DebouncedInput
             type="text"
             value={flags.overpassBaseUrl}
             placeholder="https://overpass-api.de"
-            onChange={(e) => updateFlags({ overpassBaseUrl: e.target.value } as Partial<Flags>)}
+            onCommit={(v) => {
+              if (v !== flags.overpassBaseUrl) updateFlags({ overpassBaseUrl: v } as Partial<Flags>);
+            }}
           />
         </label>
       </div>
