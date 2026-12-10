@@ -344,9 +344,10 @@ export const TripSchema = z.object({
    * any of those here would make the whole trip fail to load or save.
    */
   .superRefine((trip, ctx) => {
-    const dup = (ids: string[], path: "places" | "days", what: string) => {
+    const checkDup = (items: readonly { id: string }[], path: "places" | "days", what: string) => {
       const seen = new Set<string>();
-      ids.forEach((id, i) => {
+      for (let i = 0; i < items.length; i++) {
+        const id = items[i]!.id;
         if (seen.has(id)) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
@@ -355,18 +356,10 @@ export const TripSchema = z.object({
           });
         }
         seen.add(id);
-      });
+      }
     };
-    dup(
-      trip.places.map((p) => p.id),
-      "places",
-      "place",
-    );
-    dup(
-      trip.days.map((d) => d.id),
-      "days",
-      "day",
-    );
+    checkDup(trip.places, "places", "place");
+    checkDup(trip.days, "days", "day");
   });
 export type Trip = z.infer<typeof TripSchema>;
 
@@ -468,14 +461,49 @@ export const migrations: Record<number, Migration> = {
 };
 
 const WEEKDAY_BY_JS_DAY: readonly Weekday[] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+const WEEKDAY_CACHE_MAX = 512;
+const weekdayCache = new Map<string, Weekday>();
 
 /** Maps a "YYYY-MM-DD" date string to its weekday, in local time (no UTC
  *  shift) — consistent with how `Day.date`/`TimeStringSchema` values are
  *  already treated as trip-local throughout this package. */
 export function weekdayOf(date: string): Weekday {
-  const [y, m, d] = date.split("-").map(Number);
-  const jsDay = new Date(y ?? 1970, (m ?? 1) - 1, d ?? 1).getDay();
-  return WEEKDAY_BY_JS_DAY[jsDay]!;
+  const cached = weekdayCache.get(date);
+  if (cached !== undefined) return cached;
+
+  let weekday: Weekday | undefined;
+  if (date.length === 10 && date.charCodeAt(4) === 45 && date.charCodeAt(7) === 45) {
+    const y0 = date.charCodeAt(0) - 48;
+    const y1 = date.charCodeAt(1) - 48;
+    const y2 = date.charCodeAt(2) - 48;
+    const y3 = date.charCodeAt(3) - 48;
+    const m0 = date.charCodeAt(5) - 48;
+    const m1 = date.charCodeAt(6) - 48;
+    const d0 = date.charCodeAt(8) - 48;
+    const d1 = date.charCodeAt(9) - 48;
+    if (
+      y0 >= 0 && y0 <= 9 && y1 >= 0 && y1 <= 9 && y2 >= 0 && y2 <= 9 && y3 >= 0 && y3 <= 9 &&
+      m0 >= 0 && m0 <= 9 && m1 >= 0 && m1 <= 9 &&
+      d0 >= 0 && d0 <= 9 && d1 >= 0 && d1 <= 9
+    ) {
+      const y = y0 * 1000 + y1 * 100 + y2 * 10 + y3;
+      const m = m0 * 10 + m1;
+      const d = d0 * 10 + d1;
+      const daysSinceEpoch = Date.UTC(y, m - 1, d) / 86_400_000;
+      const jsDay = (((daysSinceEpoch + 4) % 7) + 7) % 7;
+      weekday = WEEKDAY_BY_JS_DAY[jsDay]!;
+    }
+  }
+  if (weekday === undefined) {
+    const [y, m, d] = date.split("-").map(Number);
+    const jsDay = new Date(y ?? 1970, (m ?? 1) - 1, d ?? 1).getDay();
+    weekday = WEEKDAY_BY_JS_DAY[jsDay]!;
+  }
+  if (weekdayCache.size >= WEEKDAY_CACHE_MAX) {
+    weekdayCache.clear();
+  }
+  weekdayCache.set(date, weekday);
+  return weekday;
 }
 
 /** Solver-facing encoding of "closed all day". `packages/solver/src/sequence.ts`'s
@@ -551,10 +579,12 @@ export function parseTrip(raw: unknown): Trip {
     );
   }
   let cur = obj;
-  for (let version = Math.max(1, v); version <= schemaVersion; version++) {
-    const migrate = migrations[version];
-    if (migrate) cur = migrate(cur);
-    cur = { ...cur, schemaVersion: version };
+  if (Number.isInteger(v) && v < schemaVersion) {
+    for (let version = Math.max(1, v + 1); version <= schemaVersion; version++) {
+      const migrate = migrations[version];
+      if (migrate) cur = migrate(cur);
+    }
+    cur = { ...cur, schemaVersion };
   }
   const result = TripSchema.safeParse(cur);
   if (!result.success) {

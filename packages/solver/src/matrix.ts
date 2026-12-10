@@ -130,13 +130,46 @@ export function heuristicEntry(
   carAvailable: boolean = settings.carOnly,
 ): MatrixEntry {
   const km = haversineKm(a.lat, a.lng, b.lat, b.lng) * settings.detourFactor;
-  const candidates = modeCandidates(km, settings, carAvailable);
-  const best = candidates.reduce((lowest, c) => (c.minutes < lowest.minutes ? c : lowest));
+  let hasBest = false;
+  let bestMin = 0;
+  let bestMode: Mode = "transit";
+  let bestLabel = "";
+
+  if (km <= settings.walkMaxKm) {
+    bestMin = (km / settings.walkSpeedKmh) * 60;
+    bestMode = "walk";
+    bestLabel = "walk heuristic";
+    hasBest = true;
+  }
+
+  if (carAvailable) {
+    const carMin = (km / 60) * 60 + 5;
+    if (!hasBest || carMin < bestMin) {
+      bestMin = carMin;
+      bestMode = "car";
+      bestLabel = "car heuristic";
+    }
+  } else {
+    const urbanMin = (settings.transitOverheadMin + (km / settings.transitSpeedKmh) * 60) * 1.15;
+    if (!hasBest || urbanMin < bestMin) {
+      bestMin = urbanMin;
+      bestMode = "transit";
+      bestLabel = "urban transit heuristic";
+      hasBest = true;
+    }
+    const railMin = (settings.regionalOverheadMin + (km / settings.regionalSpeedKmh) * 60) * 1.15;
+    if (railMin < bestMin) {
+      bestMin = railMin;
+      bestMode = "transit";
+      bestLabel = "regional rail heuristic";
+    }
+  }
+
   return {
-    minutes: round1(best.minutes),
-    mode: best.mode,
+    minutes: round1(bestMin),
+    mode: bestMode,
     source: "heuristic",
-    explanation: best.explanation,
+    explanation: `${bestLabel} (${km.toFixed(1)} km)`,
   };
 }
 
@@ -271,7 +304,7 @@ function resolveApiOrHeuristic(
       // transit option should lose to transit — mirroring how the
       // heuristic takes the cheapest available mode.
       const detourKm = km * settings.detourFactor;
-      if (detourKm > settings.walkMaxKm) return heuristicEntry(a, b, settings, false);
+      if (detourKm > settings.walkMaxKm) return heuristic;
       const transitBest = nonWalkHeuristic(detourKm, settings);
       if (transitBest && transitBest.minutes < candidate.minutes) return transitBest;
     }
@@ -281,8 +314,8 @@ function resolveApiOrHeuristic(
 
   // Car is available (car-rental day or whole-trip carOnly): evaluate over
   // available modes {car, walk (<= walkMaxKm)}.
-  const detourKm = haversineKm(a.lat, a.lng, b.lat, b.lng) * settings.detourFactor;
   const rawKm = haversineKm(a.lat, a.lng, b.lat, b.lng);
+  const detourKm = rawKm * settings.detourFactor;
   const hasApi = typeof apiMinutes === "number" && Number.isFinite(apiMinutes);
   const mode = apiMode(profile);
 
@@ -347,12 +380,39 @@ function candidateExplanation(a: Place, b: Place, minutes: number, profile: stri
   return `OSRM ${apiProfileLabel(profile)} (${haversineKm(a.lat, a.lng, b.lat, b.lng).toFixed(1)} km)`;
 }
 
+const MISSING_ENTRY: MatrixEntry = {
+  minutes: 0,
+  mode: "walk",
+  source: "heuristic",
+  explanation: "no travel data (place missing from trip)",
+};
+
+const SELF_HEURISTIC_ENTRY: MatrixEntry = {
+  minutes: 0,
+  mode: "walk",
+  source: "heuristic",
+  explanation: "walk heuristic (0.0 km)",
+};
+
+function buildMinutesFlat(entries: MatrixEntry[][], m: number): Float64Array {
+  const flat = new Float64Array(m * m);
+  for (let i = 0; i < m; i++) {
+    const row = entries[i]!;
+    const base = i * m;
+    for (let j = 0; j < m; j++) flat[base + j] = row[j]!.minutes;
+  }
+  return flat;
+}
+
 /** Asymmetric-capable travel-time matrix over all nodes (places incl. bases). */
 export class TravelMatrix {
   readonly nodes: string[];
   readonly indexOf: Map<string, number>;
   readonly entries: MatrixEntry[][];
+  readonly stride: number;
+  readonly minutesFlat: Float64Array;
   private carEntries?: MatrixEntry[][];
+  private carMinutesFlat?: Float64Array;
   private overrides: Map<string, MatrixEntry>;
   private apiDurations: number[][] | undefined;
   private apiProfile: string;
@@ -371,8 +431,10 @@ export class TravelMatrix {
     carByDay: boolean[] = [],
   ) {
     this.nodes = nodes;
+    this.stride = nodes.length;
     this.indexOf = new Map(nodes.map((id, i) => [id, i]));
     this.entries = entries;
+    this.minutesFlat = buildMinutesFlat(entries, this.stride);
     this.overrides = overrides;
     this.apiDurations = apiDurations;
     this.apiProfile = apiProfile;
@@ -391,6 +453,7 @@ export class TravelMatrix {
     if (!this.carEntries) {
       if (this.settings.carOnly) {
         this.carEntries = this.entries;
+        this.carMinutesFlat = this.minutesFlat;
       } else {
         this.carEntries = this.nodes.map((from) =>
           this.nodes.map((to) => this.entryFor(from, to, true)),
@@ -401,13 +464,11 @@ export class TravelMatrix {
   }
 
   private entryFor(fromId: string, toId: string, carAvailable: boolean = this.settings.carOnly): MatrixEntry {
-    const ov = this.overrides.get(`${fromId}->${toId}`);
+    const ov = this.overrides.size > 0 ? this.overrides.get(`${fromId}->${toId}`) : undefined;
     if (ov) return ov;
     const a = this.placesById.get(fromId);
     const b = this.placesById.get(toId);
-    if (!a || !b) {
-      return { minutes: 0, mode: "walk", source: "heuristic", explanation: "no travel data (place missing from trip)" };
-    }
+    if (!a || !b) return MISSING_ENTRY;
     // Precedence: override > api > heuristic (api is guarded — see resolveApiOrHeuristic).
     const i = this.indexOf.get(fromId);
     const j = this.indexOf.get(toId);
@@ -418,43 +479,65 @@ export class TravelMatrix {
   get(fromId: string, toId: string): MatrixEntry {
     const i = this.indexOf.get(fromId);
     const j = this.indexOf.get(toId);
-    if (i === undefined || j === undefined) {
-      // Degenerate node (unknown base): charge nothing but keep the solve going.
-      return { minutes: 0, mode: "walk", source: "heuristic", explanation: "no travel data (place missing from trip)" };
-    }
+    if (i === undefined || j === undefined) return MISSING_ENTRY;
     return this.entries[i]![j]!;
   }
 
+  minutesByIdx(i: number, j: number): number {
+    return this.minutesFlat[i * this.stride + j]!;
+  }
+
+  minutesTableForDay(dayIdx?: number): Float64Array {
+    if (!this.hasCar(dayIdx)) return this.minutesFlat;
+    if (!this.carMinutesFlat) {
+      const car = this.ensureCarEntries();
+      this.carMinutesFlat = car === this.entries ? this.minutesFlat : buildMinutesFlat(car, this.stride);
+    }
+    return this.carMinutesFlat;
+  }
+
   minutes(fromId: string, toId: string): number {
-    return this.get(fromId, toId).minutes;
+    const i = this.indexOf.get(fromId);
+    const j = this.indexOf.get(toId);
+    return i === undefined || j === undefined ? 0 : this.minutesFlat[i * this.stride + j]!;
   }
 
   getForDay(fromId: string, toId: string, dayIdx?: number): MatrixEntry {
-    if (!this.hasCar(dayIdx)) {
-      return this.get(fromId, toId);
-    }
+    if (!this.hasCar(dayIdx)) return this.get(fromId, toId);
     const i = this.indexOf.get(fromId);
     const j = this.indexOf.get(toId);
-    if (i === undefined || j === undefined) {
-      return { minutes: 0, mode: "walk", source: "heuristic", explanation: "no travel data (place missing from trip)" };
-    }
+    if (i === undefined || j === undefined) return MISSING_ENTRY;
     return this.ensureCarEntries()[i]![j]!;
   }
 
   minutesForDay(fromId: string, toId: string, dayIdx?: number): number {
-    return this.getForDay(fromId, toId, dayIdx).minutes;
+    const i = this.indexOf.get(fromId);
+    const j = this.indexOf.get(toId);
+    return i === undefined || j === undefined ? 0 : this.minutesTableForDay(dayIdx)[i * this.stride + j]!;
   }
 
   /** Recompute one node's row and column (e.g. place moved). */
   updateNode(nodeId: string): void {
     const idx = this.indexOf.get(nodeId);
     if (idx === undefined) return;
-    for (let k = 0; k < this.nodes.length; k++) {
-      this.entries[idx]![k] = this.entryFor(this.nodes[idx]!, this.nodes[k]!, this.settings.carOnly);
-      this.entries[k]![idx] = this.entryFor(this.nodes[k]!, this.nodes[idx]!, this.settings.carOnly);
+    const m = this.stride;
+    const rowBase = idx * m;
+    for (let k = 0; k < m; k++) {
+      const eRow = this.entryFor(this.nodes[idx]!, this.nodes[k]!, this.settings.carOnly);
+      const eCol = this.entryFor(this.nodes[k]!, this.nodes[idx]!, this.settings.carOnly);
+      this.entries[idx]![k] = eRow;
+      this.entries[k]![idx] = eCol;
+      this.minutesFlat[rowBase + k] = eRow.minutes;
+      this.minutesFlat[k * m + idx] = eCol.minutes;
       if (this.carEntries && this.carEntries !== this.entries) {
-        this.carEntries[idx]![k] = this.entryFor(this.nodes[idx]!, this.nodes[k]!, true);
-        this.carEntries[k]![idx] = this.entryFor(this.nodes[k]!, this.nodes[idx]!, true);
+        const cRow = this.entryFor(this.nodes[idx]!, this.nodes[k]!, true);
+        const cCol = this.entryFor(this.nodes[k]!, this.nodes[idx]!, true);
+        this.carEntries[idx]![k] = cRow;
+        this.carEntries[k]![idx] = cCol;
+        if (this.carMinutesFlat && this.carMinutesFlat !== this.minutesFlat) {
+          this.carMinutesFlat[rowBase + k] = cRow.minutes;
+          this.carMinutesFlat[k * m + idx] = cCol.minutes;
+        }
       }
     }
   }
@@ -579,22 +662,54 @@ export function buildProblem(
     if (o.symmetric) overrides.set(`${o.toId}->${o.fromId}`, entry);
   }
 
-  const entries: MatrixEntry[][] = nodes.map((from, i) =>
-    nodes.map((to, j) => {
-      const ov = overrides.get(`${from}->${to}`);
-      if (ov) return ov;
-      const a = placesById.get(from);
-      const b = placesById.get(to);
-      if (!a || !b) {
-        return { minutes: 0, mode: "walk" as Mode, source: "heuristic" as LegSource, explanation: "no travel data (place missing from trip)" };
+  const mCount = nodes.length;
+  const nodePlaces = nodes.map((id) => placesById.get(id));
+  const entries: MatrixEntry[][] = Array.from({ length: mCount }, () => new Array<MatrixEntry>(mCount));
+  const hasOverrides = overrides.size > 0;
+  const hasApi = apiDurations !== undefined;
+
+  for (let i = 0; i < mCount; i++) {
+    const from = nodes[i]!;
+    const a = nodePlaces[i];
+
+    // Diagonal fast path (i === j).
+    const ovDiag = hasOverrides ? overrides.get(`${from}->${from}`) : undefined;
+    if (ovDiag) {
+      entries[i]![i] = ovDiag;
+    } else if (!a) {
+      entries[i]![i] = MISSING_ENTRY;
+    } else if (hasApi) {
+      entries[i]![i] = resolveApiOrHeuristic(a, a, apiDurations[i]?.[i], apiProfile, settings);
+    } else if (Number.isFinite(a.lat) && Number.isFinite(a.lng)) {
+      entries[i]![i] = SELF_HEURISTIC_ENTRY;
+    } else {
+      entries[i]![i] = heuristicEntry(a, a, settings);
+    }
+
+    for (let j = i + 1; j < mCount; j++) {
+      const to = nodes[j]!;
+      const b = nodePlaces[j];
+      const ovIJ = hasOverrides ? overrides.get(`${from}->${to}`) : undefined;
+      const ovJI = hasOverrides ? overrides.get(`${to}->${from}`) : undefined;
+
+      if (!hasApi && !ovIJ && !ovJI) {
+        const entry = !a || !b ? MISSING_ENTRY : heuristicEntry(a, b, settings);
+        entries[i]![j] = entry;
+        entries[j]![i] = entry;
+      } else {
+        entries[i]![j] = ovIJ
+          ? ovIJ
+          : !a || !b
+            ? MISSING_ENTRY
+            : resolveApiOrHeuristic(a, b, apiDurations?.[i]?.[j], apiProfile, settings);
+        entries[j]![i] = ovJI
+          ? ovJI
+          : !a || !b
+            ? MISSING_ENTRY
+            : resolveApiOrHeuristic(b, a, apiDurations?.[j]?.[i], apiProfile, settings);
       }
-      // Precedence: override > api > heuristic (api is guarded — see
-      // resolveApiOrHeuristic). apiDurations[i][j] follows the problem node
-      // order (places first, then non-place base ids).
-      const api = apiDurations?.[i]?.[j];
-      return resolveApiOrHeuristic(a, b, api, apiProfile, settings);
-    }),
-  );
+    }
+  }
 
   const weights = {
     travel: settings.weights?.travel ?? 1,
@@ -611,8 +726,6 @@ export function buildProblem(
   const schedulable = trip.places.filter((p) => !baseIdSet.has(p.id) && p.category !== "hotel");
 
   const stayGroups: number[][] = staySegments(trip.days);
-  const clusters = clusterPlaces(schedulable);
-  const regionAdjacency = buildAdjacencyMapping(clusters);
 
   // Per-day car availability: a day is a car day when any rental's date
   // range (inclusive of both endpoints) covers the day's date, or when the
@@ -625,6 +738,8 @@ export function buildProblem(
   });
   const hasAnyCar = settings.carOnly || carByDay.some(Boolean);
 
+  let cachedRegionAdjacency: Map<string, Set<string>> | undefined;
+
   return {
     trip,
     settings,
@@ -635,7 +750,15 @@ export function buildProblem(
     matrix: new TravelMatrix(nodes, entries, overrides, placesById, settings, apiDurations, apiProfile, carByDay),
     weights,
     stayGroups,
-    regionAdjacency,
+    get regionAdjacency(): Map<string, Set<string>> {
+      if (!cachedRegionAdjacency) {
+        cachedRegionAdjacency = buildAdjacencyMapping(clusterPlaces(schedulable));
+      }
+      return cachedRegionAdjacency;
+    },
+    set regionAdjacency(value: Map<string, Set<string>>) {
+      cachedRegionAdjacency = value;
+    },
     carByDay,
     hasAnyCar,
   };

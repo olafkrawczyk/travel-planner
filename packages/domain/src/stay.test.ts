@@ -234,6 +234,26 @@ describe("withoutStay", () => {
   });
 });
 
+describe("validateStays", () => {
+  it("detects a missing hotel in multi-stay schedules via Set lookup", () => {
+    const trip = makeTrip(6, ["a", "b"]);
+    const stays: Stay[] = [
+      { hotelId: "a", checkInDayIdx: 0, nights: 3 },
+      { hotelId: "missing", checkInDayIdx: 3, nights: 3 },
+    ];
+    expect(validateStays(stays, trip)).toBe("Stay hotel not found.");
+    expect(
+      validateStays(
+        [
+          { hotelId: "a", checkInDayIdx: 0, nights: 3 },
+          { hotelId: "b", checkInDayIdx: 3, nights: 3 },
+        ],
+        trip,
+      ),
+    ).toBeNull();
+  });
+});
+
 /** Test-only mirror of the store's day write-back (baseStartId/baseEndId/
  *  stayStart), used to exercise the staysFor(...) round trip without pulling
  *  in the store module. */
