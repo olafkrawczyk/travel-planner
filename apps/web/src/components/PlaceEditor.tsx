@@ -1,5 +1,5 @@
-import { useId, useState, type FormEvent } from "react";
-import type { Category, Place, Trip } from "@app/domain";
+import { useCallback, useId, useMemo, useState, type FormEvent } from "react";
+import type { Category, Place, TimeWindow, WeeklyPattern } from "@app/domain";
 import { newPlaceId } from "@app/domain";
 import { appointmentStart, useStore } from "../store";
 import { baseUsage, clearDanglingDayLocations, normalizePlace, removePlaceFromTrip } from "../places";
@@ -107,24 +107,30 @@ export function openingHoursOnSave(
 }
 
 /** Place editor: create (from map click) or edit (task 7.4). A modal on
- *  desktop/iPad, a full-screen page on phones. */
+ *  desktop/iPad, a full-screen page on phones. Gated on `editingPlaceId` so a
+ *  closed editor never subscribes to `currentTrip`. */
 export function PlaceEditor() {
-  const trip = useStore((s) => s.currentTrip);
   const editingPlaceId = useStore((s) => s.editingPlaceId);
+  if (editingPlaceId === null) return null;
+  return <PlaceEditorModal editingPlaceId={editingPlaceId} />;
+}
+
+function PlaceEditorModal({ editingPlaceId }: { editingPlaceId: string }) {
+  const trip = useStore((s) => s.currentTrip);
   const pendingCoords = useStore((s) => s.pendingCoords);
   const openPlaceEditor = useStore((s) => s.openPlaceEditor);
   const mutateTrip = useStore((s) => s.mutateTrip);
   const setToast = useStore((s) => s.setToast);
   const isPhone = useIsPhone();
 
+  const existingRegions = useMemo(
+    () => collectRegionOptions((trip?.places ?? []).map((p) => p.region ?? "")),
+    [trip?.places],
+  );
+
   const existing = trip?.places.find((p) => p.id === editingPlaceId);
   const isNew = !existing && editingPlaceId === "new" && pendingCoords !== null;
   if (!trip || (!existing && !isNew)) return null;
-
-  // Every region already in use anywhere in the trip, for the region picker
-  // below — computed here (not in PlaceEditorInner) so it reflects the
-  // whole trip, not just the place currently being edited.
-  const existingRegions = collectRegionOptions(trip.places.map((p) => p.region ?? ""));
 
   return (
     <PlaceEditorInner
@@ -196,14 +202,27 @@ function PlaceEditorInner(props: {
   // (and Save keeps) the place's live fields, so a background OSM prefill
   // landing while the editor is open is displayed and not overwritten.
   const [ohEdit, setOhState] = useState<OpeningHoursLocalState | null>(null);
-  const ohState = ohEdit ?? deriveOpeningHoursLocalState(place);
+  const derivedOhState = useMemo(() => deriveOpeningHoursLocalState(place), [place]);
+  const ohState = ohEdit ?? derivedOhState;
+  const currentForDiff = useMemo(
+    () => ({ weekly: ohState.weekly, closedDates: ohState.closedDates, openingHours: ohState.openingHours }),
+    [ohState.weekly, ohState.closedDates, ohState.openingHours],
+  );
+  const handleApplyOsm = useCallback(
+    ({ weekly, closedDates, openingHours }: { weekly: WeeklyPattern; closedDates: string[]; openingHours: Record<string, TimeWindow[]> }) =>
+      setOhState({ mode: "has_hours", weekly, closedDates, openingHours }),
+    [],
+  );
   const [region, setRegion] = useState(place?.region ?? "");
   // Whether the region control is in "type a brand-new name" mode (picked
   // "＋ New region…") rather than picking an existing one. See the Region
   // field below for the auto-vs-manual legibility this whole block exists
   // for (task 4.3).
   const [addingRegion, setAddingRegion] = useState(false);
-  const regionOptions = collectRegionOptions(existingRegions, addingRegion ? undefined : region);
+  const regionOptions = useMemo(
+    () => collectRegionOptions(existingRegions, addingRegion ? undefined : region),
+    [existingRegions, addingRegion, region],
+  );
   const [notes, setNotes] = useState(place?.notes ?? "");
   // Text drafts (not numbers) so a cleared field or a lone "-" survive
   // while typing; parsed and validated in save().
@@ -322,10 +341,8 @@ function PlaceEditorInner(props: {
           days={days}
           timezone={timezone}
           overpassBaseUrl={flags.overpassBaseUrl}
-          current={{ weekly: ohState.weekly, closedDates: ohState.closedDates, openingHours: ohState.openingHours }}
-          onApply={({ weekly, closedDates, openingHours }) =>
-            setOhState({ mode: "has_hours", weekly, closedDates, openingHours })
-          }
+          current={currentForDiff}
+          onApply={handleApplyOsm}
         />
       )}
     </>

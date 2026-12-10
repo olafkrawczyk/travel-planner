@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { MemoryGeoCache, PhotonClient, type GeoResult } from "@app/geo";
 import { newPlaceId } from "@app/domain";
 import { useStore } from "../store";
@@ -6,7 +6,7 @@ import { PHOTON_CONTACT } from "../photonContact";
 
 const photon = new PhotonClient({
   cache: new MemoryGeoCache(),
-  debounceMs: 300,
+  debounceMs: 0,
   appName: "travel-planner",
   contactEmail: PHOTON_CONTACT,
 });
@@ -42,11 +42,14 @@ function SearchIcon() {
 /**
  * Debounced, cached geocoding search that adds places (task 7.3).
  * The query itself is debounced here so typing produces a single trailing
- * request per pause; the client-side debounce stays as a second layer.
+ * request per pause; PhotonClient uses `debounceMs: 0` to avoid double delay.
  * `onAdded` fires with the new place's id after a result is added (the phone
  * Add place page uses it to move on to editing the place).
  */
-export function SearchBox({ autoFocus, onAdded }: { autoFocus?: boolean; onAdded?(placeId: string): void } = {}) {
+export const SearchBox = memo(function SearchBox({
+  autoFocus,
+  onAdded,
+}: { autoFocus?: boolean; onAdded?(placeId: string): void } = {}) {
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
   const [results, setResults] = useState<GeoResult[]>([]);
@@ -202,4 +205,4 @@ export function SearchBox({ autoFocus, onAdded }: { autoFocus?: boolean; onAdded
       )}
     </div>
   );
-}
+});

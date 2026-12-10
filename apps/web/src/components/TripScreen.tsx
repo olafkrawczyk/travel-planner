@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useRef,
   useState,
@@ -26,6 +27,27 @@ function formatHHMM(iso: string | null): string {
   const d = new Date(iso);
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
+
+/** Isolated autosave status badge so idle → saving → saved → idle transitions
+ *  never re-render TripScreen. */
+const SaveStatus = memo(function SaveStatus() {
+  const saveState = useStore((s) => s.saveState);
+  const savedAt = useStore((s) => s.savedAt);
+  const saveError = useStore((s) => s.saveError);
+  if (saveState === "idle") return null;
+  return (
+    <span
+      className={"save-status hint" + (saveState === "error" ? " save-error" : "")}
+      title={saveState === "error" ? `Not saved: ${saveError}` : undefined}
+    >
+      {saveState === "saving"
+        ? "Saving…"
+        : saveState === "error"
+          ? "⚠ Not saved"
+          : `Saved ${formatHHMM(savedAt)}`}
+    </span>
+  );
+});
 
 function ChevronDownIcon() {
   return (
@@ -100,12 +122,9 @@ export function TripScreen() {
   const trip = useStore((s) => s.currentTrip);
   const itinerary = useStore((s) => s.itinerary);
   const solving = useStore((s) => s.solving);
-  const past = useStore((s) => s.past);
-  const future = useStore((s) => s.future);
+  const canUndo = useStore((s) => s.past.length > 0);
+  const canRedo = useStore((s) => s.future.length > 0);
   const mutateTrip = useStore((s) => s.mutateTrip);
-  const saveState = useStore((s) => s.saveState);
-  const savedAt = useStore((s) => s.savedAt);
-  const saveError = useStore((s) => s.saveError);
   const dirty = useStore((s) => s.dirty);
   const pendingChanges = useStore((s) => s.pendingChanges);
   const undo = useStore((s) => s.undo);
@@ -123,11 +142,21 @@ export function TripScreen() {
   // `.timeline-pane`'s height via the `--sheet-height` custom property (see
   // mobile.css) — inert on desktop, where the split view doesn't use it.
   const [sheetVh, setSheetVh] = useState(SHEET_DEFAULT_VH);
-  const sheetDragRef = useRef<{ startY: number; startVh: number } | null>(null);
+  const timelinePaneRef = useRef<HTMLDivElement>(null);
+  const sheetVhRef = useRef(SHEET_DEFAULT_VH);
+  const sheetDragRafRef = useRef<number | null>(null);
+  const sheetDragRef = useRef<{ startY: number; startVh: number; startInnerHeight: number } | null>(null);
   // The sheet's top edge must never rise above the bottom of the day strip,
   // or the map and the handle become unreachable. Measured, not hard-coded.
   const tripScreenRef = useRef<HTMLDivElement>(null);
   const [sheetMaxVh, setSheetMaxVh] = useState(() => maxSheetVh(window.innerHeight, 0));
+
+  useEffect(
+    () => () => {
+      if (sheetDragRafRef.current !== null) cancelAnimationFrame(sheetDragRafRef.current);
+    },
+    [],
+  );
 
   useEffect(() => {
     const strip = tripScreenRef.current?.querySelector(".day-strip");
@@ -169,21 +198,43 @@ export function TripScreen() {
     setToast(await shareTripLive(trip!.id));
   }
 
-  /** Pointer-driven bottom-sheet resize (touch + mouse); see `sheetVh` above. */
+  /** Pointer-driven bottom-sheet resize (touch + mouse); see `sheetVh` above.
+   *  Updates `--sheet-height` directly via rAF during drag and commits React
+   *  state only on pointerup (zero TripScreen re-renders per drag frame). */
   function handleSheetPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
     e.currentTarget.setPointerCapture(e.pointerId);
-    sheetDragRef.current = { startY: e.clientY, startVh: sheetVh };
+    sheetVhRef.current = sheetVh;
+    sheetDragRef.current = {
+      startY: e.clientY,
+      startVh: sheetVh,
+      startInnerHeight: window.innerHeight || 1,
+    };
   }
   function handleSheetPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
     const drag = sheetDragRef.current;
     if (!drag) return;
     // Dragging up (smaller clientY) grows the sheet, so the delta is inverted.
-    const deltaVh = ((drag.startY - e.clientY) / window.innerHeight) * 100;
-    setSheetVh(clampSheetVh(drag.startVh + deltaVh, sheetMaxVh));
+    const deltaVh = ((drag.startY - e.clientY) / drag.startInnerHeight) * 100;
+    sheetVhRef.current = clampSheetVh(drag.startVh + deltaVh, sheetMaxVh);
+    if (sheetDragRafRef.current === null) {
+      sheetDragRafRef.current = requestAnimationFrame(() => {
+        sheetDragRafRef.current = null;
+        timelinePaneRef.current?.style.setProperty("--sheet-height", `${sheetVhRef.current}vh`);
+      });
+    }
   }
   function handleSheetPointerUp(e: ReactPointerEvent<HTMLDivElement>) {
+    const wasDragging = sheetDragRef.current !== null;
     sheetDragRef.current = null;
+    if (sheetDragRafRef.current !== null) {
+      cancelAnimationFrame(sheetDragRafRef.current);
+      sheetDragRafRef.current = null;
+    }
     if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    if (wasDragging) {
+      timelinePaneRef.current?.style.setProperty("--sheet-height", `${sheetVhRef.current}vh`);
+      setSheetVh(sheetVhRef.current);
+    }
   }
   /** Keyboard equivalent of the drag (role="separator" convention: arrow keys
    *  adjust the value, Home/End jump to the bounds). */
@@ -234,18 +285,7 @@ export function TripScreen() {
         </div>
 
         {solving && <span className="spinner" title="Solver running (non-blocking)" />}
-        {saveState !== "idle" && (
-          <span
-            className={"save-status hint" + (saveState === "error" ? " save-error" : "")}
-            title={saveState === "error" ? `Not saved: ${saveError}` : undefined}
-          >
-            {saveState === "saving"
-              ? "Saving…"
-              : saveState === "error"
-                ? "⚠ Not saved"
-                : `Saved ${formatHHMM(savedAt)}`}
-          </span>
-        )}
+        <SaveStatus />
         <SyncBadge />
 
         <div className="trip-actions">
@@ -291,7 +331,7 @@ export function TripScreen() {
           <button
             className="btn-ghost"
             onClick={undo}
-            disabled={past.length === 0}
+            disabled={!canUndo}
             title="Undo (Ctrl+Z)"
             aria-label="Undo"
           >
@@ -300,7 +340,7 @@ export function TripScreen() {
           <button
             className="btn-ghost"
             onClick={redo}
-            disabled={future.length === 0}
+            disabled={!canRedo}
             title="Redo (Ctrl+Shift+Z)"
             aria-label="Redo"
           >
@@ -358,7 +398,7 @@ export function TripScreen() {
           <SearchBox />
           <MapView />
         </div>
-        <div className="timeline-pane" style={{ "--sheet-height": `${sheetVh}vh` } as CSSProperties}>
+        <div ref={timelinePaneRef} className="timeline-pane" style={{ "--sheet-height": `${sheetVh}vh` } as CSSProperties}>
           <div
             className="bottom-sheet-handle"
             role="separator"

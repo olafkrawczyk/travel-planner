@@ -1,9 +1,8 @@
-import { useState, type CSSProperties, type ReactNode } from "react";
-import type { DayPlan, Itinerary, Place, TravelOverride } from "@app/domain";
+import { memo, useCallback, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import type { DayPlan, Place, Stop, TravelOverride, Trip } from "@app/domain";
 import { useStore, dayColor } from "../store";
 import { UnscheduledTray } from "./UnscheduledTray";
 import { formatDuration } from "../format";
-import { isVisited } from "../visited";
 import { isDayCarAvailable } from "../rentals";
 import { upsertTravelOverride } from "../travelOverrides";
 import { CarIcon } from "./StaysPanel";
@@ -88,10 +87,6 @@ function layoutDayTrack(plan: DayPlan): { rows: TrackRow[]; totalPx: number } {
     return { legInPx, waitPx, stopPx, legOutPx };
   });
   return { rows, totalPx };
-}
-
-function placeOf(places: Place[], id: string): Place | undefined {
-  return places.find((p) => p.id === id);
 }
 
 /**
@@ -199,23 +194,20 @@ const CheckIcon = () => (
  * Timeline: per-day sections with stops and legs, unscheduled tray,
  * drag-between-days + move-to-day menu, pin/lock toggles (tasks 8.1–8.4, 9.1–9.2).
  */
-export function Timeline() {
+export const Timeline = memo(function Timeline() {
   const trip = useStore((s) => s.currentTrip);
   const itinerary = useStore((s) => s.itinerary);
   const solving = useStore((s) => s.solving);
   const dirty = useStore((s) => s.dirty);
-  const saveState = useStore((s) => s.saveState);
+  const saveFailed = useStore((s) => s.saveState === "error");
   const regenerate = useStore((s) => s.regenerate);
-  if (!trip || !itinerary) return null;
 
-  const plans = new Map(itinerary.days.map((d) => [d.dayId, d]));
-  // A trip with no schedulable places (hotels don't count — see the
-  // solver's own `schedulable` filter in matrix.ts) has nothing for the
-  // per-day "nothing scheduled" hints or the "everything fits" tray message
-  // to meaningfully report; both would otherwise read as a dead end (P1 #4)
-  // or an outright lie ("everything fits" when there was nothing to fit).
-  // This one banner replaces both with the actual next step.
-  const hasPlaces = trip.places.some((p) => p.category !== "hotel");
+  const placeById = useMemo(() => new Map((trip?.places ?? []).map((p) => [p.id, p])), [trip?.places]);
+  const visitedSet = useMemo(() => new Set(trip?.visitedPlaceIds ?? []), [trip?.visitedPlaceIds]);
+  const plans = useMemo(() => new Map((itinerary?.days ?? []).map((d) => [d.dayId, d])), [itinerary?.days]);
+  const hasPlaces = useMemo(() => (trip?.places ?? []).some((p) => p.category !== "hotel"), [trip?.places]);
+
+  if (!trip || !itinerary) return null;
 
   return (
     <div className={"timeline" + (solving ? " solving" : "")}>
@@ -230,7 +222,7 @@ export function Timeline() {
       {dirty && !solving && (
         <div className="stale-banner">
           Itinerary out of date —{" "}
-          {saveState === "error"
+          {saveFailed
             ? "your changes are NOT being saved (see the save status above)"
             : "your changes are saved"}
           , but new or moved places won't appear here (or in the "couldn't fit" tray) until you
@@ -251,17 +243,19 @@ export function Timeline() {
             baseStartId={day.baseStartId}
             baseEndId={day.baseEndId}
             plan={plan}
-            itinerary={itinerary}
             trip={trip}
+            hasPlaces={hasPlaces}
+            placeById={placeById}
+            visitedSet={visitedSet}
           />
         );
       })}
-      <UnscheduledTray itinerary={itinerary} trip={trip} />
+      <UnscheduledTray itinerary={itinerary} trip={trip} placeById={placeById} />
     </div>
   );
-}
+});
 
-function DaySection(props: {
+const DaySection = memo(function DaySection(props: {
   dayIndex: number;
   date: string;
   start: string;
@@ -270,31 +264,39 @@ function DaySection(props: {
   baseStartId: string;
   baseEndId: string;
   plan?: DayPlan;
-  itinerary: Itinerary;
-  trip: NonNullable<ReturnType<typeof useStore.getState>["currentTrip"]>;
+  trip: Trip;
+  hasPlaces: boolean;
+  placeById: ReadonlyMap<string, Place>;
+  visitedSet: ReadonlySet<string>;
 }) {
-  const { dayIndex, date, plan, trip } = props;
+  const { dayIndex, date, plan, trip, hasPlaces, placeById, visitedSet } = props;
+  const day = trip.days[dayIndex]!;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [dropActive, setDropActive] = useState(false);
   const mutateTrip = useStore((s) => s.mutateTrip);
-  const setHovered = useStore((s) => s.setHovered);
-  const hoveredPlaceId = useStore((s) => s.hoveredPlaceId);
-  const openPlaceEditor = useStore((s) => s.openPlaceEditor);
-  const hiddenDays = useStore((s) => s.hiddenDays);
+  const dayHidden = useStore((s) => s.hiddenDays.has(day.id));
   const toggleDayHidden = useStore((s) => s.toggleDayHidden);
   const isolateDay = useStore((s) => s.isolateDay);
   const focusDay = useStore((s) => s.focusDay);
   const regenerate = useStore((s) => s.regenerate);
-  const toggleVisited = useStore((s) => s.toggleVisited);
   const solving = useStore((s) => s.solving);
 
-  const day = trip.days[dayIndex]!;
-  const places = trip.places;
-  const baseStart = placeOf(places, props.baseStartId);
-  const baseEnd = placeOf(places, props.baseEndId);
-  const track = plan && plan.stops.length > 0 ? layoutDayTrack(plan) : null;
-  const dayHidden = hiddenDays.has(day.id);
+  const baseStart = placeById.get(props.baseStartId);
+  const baseEnd = placeById.get(props.baseEndId);
+  const track = useMemo(() => (plan && plan.stops.length > 0 ? layoutDayTrack(plan) : null), [plan]);
   const hasCar = isDayCarAvailable(day, trip.carRentals ?? [], trip.settings.carOnly);
+  const handleOverride = useCallback(
+    (fromId: string, toId: string, minutes: number) => {
+      mutateTrip(
+        (draft) => {
+          const ov: TravelOverride = { fromId, toId, minutes, symmetric: true };
+          draft.travelOverrides = upsertTravelOverride(draft.travelOverrides, ov);
+        },
+        { type: "full" },
+      );
+    },
+    [mutateTrip],
+  );
 
   return (
     <section
@@ -302,7 +304,7 @@ function DaySection(props: {
       style={{ "--day-accent": dayColor(dayIndex) } as CSSProperties}
       onDragOver={(e) => {
         e.preventDefault();
-        setDropActive(true);
+        if (!dropActive) setDropActive(true);
       }}
       onDragLeave={() => setDropActive(false)}
       onDrop={(e) => {
@@ -436,7 +438,7 @@ function DaySection(props: {
         // the top-of-timeline banner already covers that case, so this stays
         // a quiet, unstyled note instead of repeating a warning box on every
         // single day (P1 #4).
-        !places.some((p) => p.category !== "hotel") ? (
+        !hasPlaces ? (
           <p className="hint day-empty-quiet">No places yet — see the note above.</p>
         ) : (
           <p className="hint day-empty">
@@ -470,7 +472,7 @@ function DaySection(props: {
 
           <div className="track-blocks">
             {plan.stops.map((stop, i) => {
-              const place = placeOf(places, stop.placeId);
+              const place = placeById.get(stop.placeId);
               const legIn = plan.legs[i];
               const legOut = plan.legs[i + 1];
               const row = track!.rows[i]!;
@@ -485,7 +487,7 @@ function DaySection(props: {
                         <span className="track-spine-col" />
                       </div>
                       <div className="track-row-body">
-                        <LegRow leg={legIn} places={places} onOverride={handleOverride} />
+                        <LegRow leg={legIn} placeById={placeById} onOverride={handleOverride} />
                       </div>
                     </div>
                   )}
@@ -500,50 +502,15 @@ function DaySection(props: {
                       </div>
                     </div>
                   )}
-                  <div
-                    className={"track-row track-stop" + (hoveredPlaceId === stop.placeId ? " hovered" : "") + (isVisited(trip, stop.placeId) ? " visited" : "")}
-                    style={{ height: `${row.stopPx}px` }}
-                    draggable
-                    onDragStart={(e) => {
-                      e.dataTransfer.setData("text/place-id", stop.placeId);
-                      e.dataTransfer.effectAllowed = "move";
-                    }}
-                    onMouseEnter={() => setHovered(stop.placeId)}
-                    onMouseLeave={() => setHovered(null)}
-                  >
-                    <div className="track-gutter">
-                      <span className="track-time-range clock">
-                        {stop.arrive}–{stop.depart}
-                      </span>
-                      <span className="track-spine-col">
-                        <span className="track-marker" aria-hidden="true">{i + 1}</span>
-                      </span>
-                    </div>
-                    <div className="track-row-body track-stop-body">
-                      <button
-                        type="button"
-                        className="visited-check"
-                        role="checkbox"
-                        aria-checked={isVisited(trip, stop.placeId)}
-                        aria-label={`Mark ${place?.name ?? stop.placeId} visited`}
-                        onClick={() => toggleVisited(stop.placeId)}
-                      >
-                        <VisitedBoxIcon checked={isVisited(trip, stop.placeId)} />
-                      </button>
-                      <button
-                        className="stop-name"
-                        onClick={() => openPlaceEditor(stop.placeId)}
-                        title="Edit place"
-                      >
-                        {place?.name ?? stop.placeId}
-                      </button>
-                      <span className="spacer" />
-                      <div className="track-stop-controls">
-                        <PinToggle placeId={stop.placeId} dayIndex={dayIndex} />
-                        <MoveMenu placeId={stop.placeId} currentDayIndex={dayIndex} />
-                      </div>
-                    </div>
-                  </div>
+                  <StopRow
+                    stop={stop}
+                    index={i}
+                    dayIndex={dayIndex}
+                    stopPx={row.stopPx}
+                    placeName={place?.name ?? stop.placeId}
+                    visited={visitedSet.has(stop.placeId)}
+                    days={trip.days}
+                  />
                   {legOut && isLast && (
                     <div className="track-row track-leg" style={{ height: `${row.legOutPx}px` }}>
                       <div className="track-gutter" aria-hidden="true">
@@ -551,7 +518,7 @@ function DaySection(props: {
                         <span className="track-spine-col" />
                       </div>
                       <div className="track-row-body">
-                        <LegRow leg={legOut} places={places} onOverride={handleOverride} />
+                        <LegRow leg={legOut} placeById={placeById} onOverride={handleOverride} />
                       </div>
                     </div>
                   )}
@@ -589,39 +556,99 @@ function DaySection(props: {
       )}
 
       {day.pinnedOrder && day.pinnedOrder.length > 0 && (
-        <p className="hint">Pinned: {day.pinnedOrder.map((id) => placeOf(places, id)?.name ?? id).join(" → ")}</p>
+        <p className="hint">Pinned: {day.pinnedOrder.map((id) => placeById.get(id)?.name ?? id).join(" → ")}</p>
       )}
     </section>
   );
+});
 
-  function handleOverride(fromId: string, toId: string, minutes: number) {
-    mutateTrip(
-      (draft) => {
-        const ov: TravelOverride = { fromId, toId, minutes, symmetric: true };
-        draft.travelOverrides = upsertTravelOverride(draft.travelOverrides, ov);
-      },
-      { type: "full" },
-    );
-  }
-}
+const StopRow = memo(function StopRow({
+  stop,
+  index,
+  dayIndex,
+  stopPx,
+  placeName,
+  visited,
+  days,
+}: {
+  stop: Stop;
+  index: number;
+  dayIndex: number;
+  stopPx: number;
+  placeName: string;
+  visited: boolean;
+  days: Trip["days"];
+}) {
+  const isHovered = useStore((s) => s.hoveredPlaceId === stop.placeId);
+  const setHovered = useStore((s) => s.setHovered);
+  const openPlaceEditor = useStore((s) => s.openPlaceEditor);
+  const toggleVisited = useStore((s) => s.toggleVisited);
+
+  return (
+    <div
+      className={"track-row track-stop" + (isHovered ? " hovered" : "") + (visited ? " visited" : "")}
+      style={{ height: `${stopPx}px` }}
+      draggable
+      onDragStart={(e) => {
+        e.dataTransfer.setData("text/place-id", stop.placeId);
+        e.dataTransfer.effectAllowed = "move";
+      }}
+      onMouseEnter={() => setHovered(stop.placeId)}
+      onMouseLeave={() => setHovered(null)}
+    >
+      <div className="track-gutter">
+        <span className="track-time-range clock">
+          {stop.arrive}–{stop.depart}
+        </span>
+        <span className="track-spine-col">
+          <span className="track-marker" aria-hidden="true">{index + 1}</span>
+        </span>
+      </div>
+      <div className="track-row-body track-stop-body">
+        <button
+          type="button"
+          className="visited-check"
+          role="checkbox"
+          aria-checked={visited}
+          aria-label={`Mark ${placeName} visited`}
+          onClick={() => toggleVisited(stop.placeId)}
+        >
+          <VisitedBoxIcon checked={visited} />
+        </button>
+        <button
+          className="stop-name"
+          onClick={() => openPlaceEditor(stop.placeId)}
+          title="Edit place"
+        >
+          {placeName}
+        </button>
+        <span className="spacer" />
+        <div className="track-stop-controls">
+          <PinToggle placeId={stop.placeId} dayIndex={dayIndex} />
+          <MoveMenu placeId={stop.placeId} currentDayIndex={dayIndex} days={days} />
+        </div>
+      </div>
+    </div>
+  );
+});
 
 /** Quiet connector row: minutes, mode, source badge (only when it's worth
  *  saying — an estimated time is the default and stays unmarked), the full
  *  explanation as a tooltip, override edit, and a Google Maps icon-link
  *  revealed on hover/focus. */
-function LegRow({
+const LegRow = memo(function LegRow({
   leg,
-  places,
+  placeById,
   onOverride,
 }: {
   leg: { fromId: string; toId: string; minutes: number; mode: string; source: string; explanation?: string };
-  places: Place[];
+  placeById: ReadonlyMap<string, Place>;
   onOverride(fromId: string, toId: string, minutes: number): void;
 }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(String(Math.round(leg.minutes)));
-  const from = placeOf(places, leg.fromId);
-  const to = placeOf(places, leg.toId);
+  const from = placeById.get(leg.fromId);
+  const to = placeById.get(leg.toId);
   // "heuristic" is the unremarkable default (an estimate) and needs no
   // badge; only a live API lookup or a user's own override are worth
   // calling out, and in plain language rather than the internal source
@@ -691,12 +718,11 @@ function LegRow({
       </a>
     </div>
   );
-}
+});
 
-function PinToggle({ placeId, dayIndex }: { placeId: string; dayIndex: number }) {
-  const trip = useStore((s) => s.currentTrip);
+const PinToggle = memo(function PinToggle({ placeId, dayIndex }: { placeId: string; dayIndex: number }) {
+  const pinned = useStore((s) => s.currentTrip?.days[dayIndex]?.pinnedOrder?.includes(placeId) ?? false);
   const mutateTrip = useStore((s) => s.mutateTrip);
-  const pinned = trip?.days[dayIndex]?.pinnedOrder?.includes(placeId) ?? false;
   return (
     <button
       className={"icon-btn" + (pinned ? " active" : "")}
@@ -712,13 +738,19 @@ function PinToggle({ placeId, dayIndex }: { placeId: string; dayIndex: number })
       <PinIcon />
     </button>
   );
-}
+});
 
 /** "Move to day N" fallback menu (mobile-friendly, task 9.1). */
-function MoveMenu({ placeId, currentDayIndex }: { placeId: string; currentDayIndex: number }) {
-  const trip = useStore((s) => s.currentTrip);
+const MoveMenu = memo(function MoveMenu({
+  placeId,
+  currentDayIndex,
+  days,
+}: {
+  placeId: string;
+  currentDayIndex: number;
+  days: Trip["days"];
+}) {
   const mutateTrip = useStore((s) => s.mutateTrip);
-  if (!trip) return null;
   return (
     <select
       className="move-menu"
@@ -731,11 +763,11 @@ function MoveMenu({ placeId, currentDayIndex }: { placeId: string; currentDayInd
       }}
     >
       <option value="">Move to…</option>
-      {trip.days.map((d, i) => (
+      {days.map((d, i) => (
         <option key={d.id} value={d.id} disabled={i === currentDayIndex}>
           Day {i + 1}
         </option>
       ))}
     </select>
   );
-}
+});

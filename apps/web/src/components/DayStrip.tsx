@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from "react";
+import { memo, useMemo, useState, type CSSProperties } from "react";
 import { tryParseHHMM } from "@app/domain";
 import { useStore, dayColor } from "../store";
 
@@ -49,17 +49,20 @@ function CrosshairIcon() {
  * correct regardless of how many days there are or how wide each tile ends
  * up — no per-item geometry to keep in sync.
  */
-export function DayStrip() {
-  const trip = useStore((s) => s.currentTrip);
+export const DayStrip = memo(function DayStrip() {
+  const days = useStore((s) => s.currentTrip?.days);
   const itinerary = useStore((s) => s.itinerary);
   const focusDay = useStore((s) => s.focusDay);
   // Local "last clicked" marker for the active tile — separate from the
   // store's `focusDayId`, which MapView clears immediately after fitting the
   // map (a one-shot pulse, not a durable selection).
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const plans = useMemo(
+    () => new Map((itinerary?.days ?? []).map((d) => [d.dayId, d])),
+    [itinerary?.days],
+  );
 
-  if (!trip) return null;
-  const plans = new Map((itinerary?.days ?? []).map((d) => [d.dayId, d]));
+  if (!days) return null;
 
   function selectDay(dayId: string, index: number) {
     setSelectedId(dayId);
@@ -74,7 +77,7 @@ export function DayStrip() {
   return (
     <div className="day-strip">
       <div className="day-strip-track" role="group" aria-label="Trip days overview">
-        {trip.days.map((day, i) => {
+        {days.map((day, i) => {
           const plan = plans.get(day.id);
           const budget = Math.max(1, tryParseHHMM(day.end) - tryParseHHMM(day.start));
           const loading = itinerary === null;
@@ -178,4 +181,4 @@ export function DayStrip() {
       </div>
     </div>
   );
-}
+});
