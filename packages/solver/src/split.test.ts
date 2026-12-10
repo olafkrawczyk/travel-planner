@@ -61,4 +61,29 @@ describe("split (Prins DP)", () => {
     const { segments } = split(problem, ["b", "a"]);
     expect(segments.flat().sort()).toEqual(["a", "b"]);
   });
+
+  it("fast-copies locked days as empty segments and handles all-locked trips", () => {
+    const places = coLocated(4, 120);
+    const problem = buildProblem(
+      trip({
+        places,
+        days: [
+          day({ id: "d1", end: "15:00" }),
+          day({ id: "d2", end: "15:00", locked: true }),
+          day({ id: "d3", end: "15:00" }),
+        ],
+      }),
+    );
+    const { segments, cost } = split(problem, ["p0", "p1", "p2", "p3"]);
+    expect(segments[1]).toEqual([]);
+    expect(segments.flat()).toEqual(["p0", "p1", "p2", "p3"]);
+    expect(Number.isFinite(cost)).toBe(true);
+
+    const allLocked = buildProblem(
+      trip({ places, days: [day({ id: "d1", locked: true }), day({ id: "d2", locked: true })] }),
+    );
+    const res = split(allLocked, ["p0", "p1"]);
+    expect(res.segments).toEqual([[], []]);
+    expect(res.cost).toBe(Number.POSITIVE_INFINITY);
+  });
 });

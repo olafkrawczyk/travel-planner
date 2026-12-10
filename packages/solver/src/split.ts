@@ -1,4 +1,3 @@
-import type { Place } from "@app/domain";
 import { parseHHMM } from "@app/domain";
 import { type Problem } from "./matrix";
 
@@ -18,6 +17,23 @@ export interface SplitResult {
 const APPT_PENALTY = 1e9;
 const OVERRUN_PENALTY = 1e7;
 
+function buildAdjacentEdges(
+  tour: string[],
+  problem: Problem,
+  dayIdx?: number,
+): Float64Array {
+  const n = tour.length;
+  const adj = new Float64Array(n);
+  const matrix = problem.matrix;
+  for (let i = 1; i < n; i++) {
+    adj[i] =
+      dayIdx === undefined
+        ? matrix.minutes(tour[i - 1]!, tour[i]!)
+        : matrix.minutesForDay(tour[i - 1]!, tour[i]!, dayIdx);
+  }
+  return adj;
+}
+
 /**
  * Prins split DP: cut the giant tour into |days| consecutive segments.
  * Segment cost = baseStart -> segment -> baseEnd incl. dwell and travel.
@@ -30,105 +46,138 @@ export function split(problem: Problem, tour: string[]): SplitResult {
   const days = problem.dayList;
   const D = days.length;
   const N = tour.length;
+  const matrix = problem.matrix;
+  const placesById = problem.placesById;
 
-  const placeOf = new Map<string, Place>();
-  for (const p of problem.places) placeOf.set(p.id, p);
+  const tourDwell = new Int32Array(N);
+  const tourApptDayId: (string | null)[] = new Array(N);
+  const tourApptStartMin = new Int32Array(N);
+  for (let i = 0; i < N; i++) {
+    const p = placesById.get(tour[i]!)!;
+    tourDwell[i] = p.dwellMin;
+    if (p.appointment) {
+      tourApptDayId[i] = p.appointment.dayId;
+      tourApptStartMin[i] = parseHHMM(p.appointment.start);
+    } else {
+      tourApptDayId[i] = null;
+      tourApptStartMin[i] = -1;
+    }
+  }
 
-  // segCost[d][i][j] = cost of day d taking tour[i..j-1].
-  const segCost: number[][][] = [];
+  const adjDefault = buildAdjacentEdges(tour, problem);
+  let adjCar: Float64Array | null = null;
+  const fromStartMin = new Float64Array(N);
+  const toEndMin = new Float64Array(N);
+
+  const strideN = N + 1;
+  let dpPrev = new Float64Array(strideN);
+  let dpNext = new Float64Array(strideN);
+  dpPrev.fill(Number.POSITIVE_INFINITY);
+  dpPrev[0] = 0;
+  const back = new Int32Array((D + 1) * strideN);
+  back.fill(-1);
+
   for (let d = 0; d < D; d++) {
     const day = days[d]!;
-    const dayStart = parseHHMM(day.start);
-    const dayEnd = parseHHMM(day.end);
-    const startNode = day.startLocation === "base" ? day.baseStartId : day.startLocation;
-    const endNode = day.endLocation === "base" ? day.baseEndId : day.endLocation;
+    const backRow = (d + 1) * strideN;
 
-    const grid: number[][] = [];
     if (day.locked) {
       // A locked day keeps only its existing content, which `split` (fresh
       // construction) does not have: it may only take the empty segment.
-      for (let i = 0; i <= N; i++) {
-        const row = new Array(N + 1).fill(Number.POSITIVE_INFINITY);
-        row[i] = 0;
-        grid.push(row);
+      for (let j = 0; j <= N; j++) {
+        const v = dpPrev[j]!;
+        if (Number.isFinite(v)) {
+          dpNext[j] = v;
+          back[backRow + j] = j;
+        } else {
+          dpNext[j] = Number.POSITIVE_INFINITY;
+        }
       }
-      segCost.push(grid);
+      const tmp = dpPrev;
+      dpPrev = dpNext;
+      dpNext = tmp;
       continue;
     }
-    for (let i = 0; i <= N; i++) {
-      grid.push(new Array(N + 1).fill(Number.POSITIVE_INFINITY));
+
+    dpNext.fill(Number.POSITIVE_INFINITY);
+    const dayStart = parseHHMM(day.start);
+    const dayEnd = parseHHMM(day.end);
+    const dayId = day.id;
+    const startNode = day.startLocation === "base" ? day.baseStartId : day.startLocation;
+    const endNode = day.endLocation === "base" ? day.baseEndId : day.endLocation;
+
+    let adj = adjDefault;
+    if (matrix.hasCar(d) && !problem.settings.carOnly) {
+      if (!adjCar) adjCar = buildAdjacentEdges(tour, problem, d);
+      adj = adjCar;
+    }
+
+    for (let p = 0; p < N; p++) {
+      const id = tour[p]!;
+      fromStartMin[p] = matrix.minutesForDay(startNode, id, d);
+      toEndMin[p] = matrix.minutesForDay(id, endNode, d);
+    }
+
+    for (let j = 0; j <= N; j++) {
+      const baseCost = dpPrev[j]!;
+      if (!Number.isFinite(baseCost)) continue;
+
+      // Empty segment (k = j, cost = 0). `<=` favours the largest j (earlier days fill first).
+      if (baseCost <= dpNext[j]!) {
+        dpNext[j] = baseCost;
+        back[backRow + j] = j;
+      }
+
       let travel = 0;
       let dwell = 0;
-      let prev = startNode;
       let t = dayStart;
       let apptMissed = false;
       let wrongDayAppts = 0;
-      for (let j = i; j <= N; j++) {
-        if (j > i) {
-          const p = placeOf.get(tour[j - 1]!)!;
-          const m = problem.matrix.minutesForDay(prev, tour[j - 1]!, d);
-          travel += m;
-          t += m;
-          if (p.appointment) {
-            if (p.appointment.dayId !== day.id) {
-              wrongDayAppts++;
-            } else {
-              const appt = parseHHMM(p.appointment.start);
-              if (t > appt) apptMissed = true; // window violated; later arrivals only worsen
-              else if (t < appt) t = appt; // wait until the window
-            }
+      for (let k = j + 1; k <= N; k++) {
+        const idx = k - 1;
+        const m = k === j + 1 ? fromStartMin[idx]! : adj[idx]!;
+        travel += m;
+        t += m;
+        const apptDay = tourApptDayId[idx];
+        if (apptDay !== null) {
+          if (apptDay !== dayId) {
+            wrongDayAppts++;
+          } else {
+            const appt = tourApptStartMin[idx]!;
+            if (t > appt) apptMissed = true; // window violated; later arrivals only worsen
+            else if (t < appt) t = appt; // wait until the window
           }
-          dwell += p.dwellMin;
-          t += p.dwellMin;
-          prev = tour[j - 1]!;
-          const back = problem.matrix.minutesForDay(prev, endNode, d);
-          const endMin = t + back;
-          const overrun = Math.max(0, endMin - dayEnd);
-          grid[i]![j] =
-            travel +
-            dwell +
-            back +
-            overrun * OVERRUN_PENALTY +
-            (apptMissed ? APPT_PENALTY : 0) +
-            wrongDayAppts * APPT_PENALTY;
-        } else {
-          grid[i]![j] = 0; // empty segment
+        }
+        const pDwell = tourDwell[idx]!;
+        dwell += pDwell;
+        t += pDwell;
+        const backMin = toEndMin[idx]!;
+        const endMin = t + backMin;
+        const overrun = Math.max(0, endMin - dayEnd);
+        const seg =
+          travel +
+          dwell +
+          backMin +
+          overrun * OVERRUN_PENALTY +
+          (apptMissed ? APPT_PENALTY : 0) +
+          wrongDayAppts * APPT_PENALTY;
+        if (!Number.isFinite(seg)) continue;
+        const total = baseCost + seg;
+        if (total <= dpNext[k]!) {
+          dpNext[k] = total;
+          back[backRow + k] = j;
         }
       }
     }
-    segCost.push(grid);
-  }
 
-  // DP: dp[d][j] = min cost of covering tour[0..j-1] with days 0..d-1.
-  const dp: number[][] = [];
-  const back: number[][] = [];
-  for (let d = 0; d <= D; d++) {
-    dp.push(new Array(N + 1).fill(Number.POSITIVE_INFINITY));
-    back.push(new Array(N + 1).fill(-1));
-  }
-  dp[0]![0] = 0;
-  for (let d = 0; d < D; d++) {
-    for (let j = 0; j <= N; j++) {
-      if (!Number.isFinite(dp[d]![j]!)) continue;
-      // Day d empty (k = j) or takes tour[j..k-1].
-      for (let k = j; k <= N; k++) {
-        const cost = segCost[d]![j]![k]!;
-        if (!Number.isFinite(cost)) continue;
-        const total = dp[d]![j]! + cost;
-        // `<=` so ties favour the largest j (earlier days fill first) — keeps
-        // the initial assignment balanced instead of dumping everything on
-        // the last day.
-        if (total <= dp[d + 1]![k]!) {
-          dp[d + 1]![k] = total;
-          back[d + 1]![k] = j;
-        }
-      }
-    }
+    const tmp = dpPrev;
+    dpPrev = dpNext;
+    dpNext = tmp;
   }
 
   // Every unlocked day's segment costs are finite, so the partition is
   // complete unless every day is locked: then nothing can be placed.
-  if (!Number.isFinite(dp[D]![N]!)) {
+  if (!Number.isFinite(dpPrev[N]!)) {
     return { segments: days.map(() => []), cost: N === 0 ? 0 : Number.POSITIVE_INFINITY };
   }
 
@@ -137,7 +186,7 @@ export function split(problem: Problem, tour: string[]): SplitResult {
   let pos = N;
   for (let d = D; d >= 1; d--) {
     cuts[d] = pos;
-    pos = back[d]![pos]!;
+    pos = back[d * strideN + pos]!;
     if (pos < 0) pos = 0; // defensive; unreachable with finite segCost
   }
   cuts[0] = 0;
@@ -146,5 +195,5 @@ export function split(problem: Problem, tour: string[]): SplitResult {
   for (let d = 0; d < D; d++) {
     segments.push(tour.slice(cuts[d]!, cuts[d + 1]!));
   }
-  return { segments, cost: dp[D]![N]! };
+  return { segments, cost: dpPrev[N]! };
 }

@@ -12,36 +12,43 @@ export function giantTour(problem: Problem, placeIds?: string[], stats?: { passe
   const n = ids.length;
   if (n <= 1) return ids;
 
-  // Precompute the symmetric heuristic cost grid once (the heuristic is
-  // symmetric; take the min direction to be robust against overrides). This
-  // keeps the improvement loops free of Map lookups.
-  const d: number[][] = ids.map((_, i) =>
-    ids.map((__, j) =>
-      i === j
-        ? 0
-        : Math.min(problem.matrix.minutes(ids[i]!, ids[j]!), problem.matrix.minutes(ids[j]!, ids[i]!)),
-    ),
-  );
-  const cost = (i: number, j: number): number => d[i]![j]!;
+  // Precompute the flat symmetric heuristic cost grid once over i < j
+  // (take the min direction to be robust against asymmetric overrides).
+  const matrix = problem.matrix;
+  const d = new Float64Array(n * n);
+  for (let i = 0; i < n; i++) {
+    const idI = ids[i]!;
+    const rowI = i * n;
+    for (let j = i + 1; j < n; j++) {
+      const idJ = ids[j]!;
+      const c = Math.min(matrix.minutes(idI, idJ), matrix.minutes(idJ, idI));
+      d[rowI + j] = c;
+      d[j * n + i] = c;
+    }
+  }
 
   // Local search from the K best nearest-neighbour starts (not just the
   // best one): 2-opt/Or-opt converges in a handful of passes, and different
   // starts land in different local optima.
-  const starts = Array.from({ length: n }, (_, start) => nearestNeighbour(n, start, cost))
-    .map((t, start) => ({ t, start, c: tourCost(t, cost) }))
+  const starts = Array.from({ length: n }, (_, start) => {
+    const t = nearestNeighbour(n, start, d);
+    return { t, start, c: tourCost(t, n, d) };
+  })
     .sort((x, y) => x.c - y.c || x.start - y.start)
     .slice(0, Math.min(K_STARTS, n));
-  let bestTour: number[] | null = null;
+  let bestTour: Int32Array | null = null;
   let bestTourCost = Number.POSITIVE_INFINITY;
   for (const { t } of starts) {
-    const improvedTour = localSearch(t, n, cost, stats);
-    const c = tourCost(improvedTour, cost);
+    const improvedTour = localSearch(t, n, d, stats);
+    const c = tourCost(improvedTour, n, d);
     if (c < bestTourCost - 1e-9) {
       bestTourCost = c;
       bestTour = improvedTour;
     }
   }
-  return bestTour!.map((i) => ids[i]!);
+  const out: string[] = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = ids[bestTour![i]!]!;
+  return out;
 }
 
 /**
@@ -54,12 +61,13 @@ export function giantTour(problem: Problem, placeIds?: string[], stats?: { passe
 const K_STARTS = 4;
 
 function localSearch(
-  initial: number[],
+  initial: Int32Array,
   n: number,
-  cost: (i: number, j: number) => number,
+  d: Float64Array,
   stats?: { passes: number },
-): number[] {
+): Int32Array {
   let tour = initial;
+  let nextTour: Int32Array = new Int32Array(n);
   let improved = true;
   let guard = 0;
   while (improved && guard++ < 100) {
@@ -67,53 +75,58 @@ function localSearch(
     improved = false;
     // 2-opt (tour treated as a cycle). At i = 0 the predecessor of tour[0]
     // is tour[n-1], so j = n-1 would make the "reversal" the whole cycle:
-    // a = e and b = f, delta 0 vs. a positive cost → it was always accepted
-    // and kept `improved` true for every guard pass. Exclude that move.
+    // a = e and b = f, delta 0 vs. a positive cost → exclude that move.
     for (let i = 0; i < n - 1; i++) {
-      for (let j = i + 2; j < (i === 0 ? n - 1 : n); j++) {
-        const a = tour[i - 1 < 0 ? n - 1 : i - 1]!;
+      const jLimit = i === 0 ? n - 1 : n;
+      for (let j = i + 2; j < jLimit; j++) {
+        const a = tour[i === 0 ? n - 1 : i - 1]!;
         const b = tour[i]!;
         const e = tour[j]!;
-        const f = tour[(j + 1) % n]!;
-        if (cost(a, e) + cost(b, f) < cost(a, b) + cost(e, f) - 1e-9) {
-          const seg = tour.slice(i, j + 1).reverse();
-          tour = [...tour.slice(0, i), ...seg, ...tour.slice(j + 1)];
+        const f = tour[j + 1 === n ? 0 : j + 1]!;
+        if (d[a * n + e]! + d[b * n + f]! < d[a * n + b]! + d[e * n + f]! - 1e-9) {
+          let lo = i;
+          let hi = j;
+          while (lo < hi) {
+            const tmp = tour[lo]!;
+            tour[lo] = tour[hi]!;
+            tour[hi] = tmp;
+            lo++;
+            hi--;
+          }
           improved = true;
         }
       }
     }
-    // Or-opt: relocate segments of 1..3. Each trial's cost change is computed
-    // as an O(1) edge delta (only the <=3 edges touched by removing the
-    // segment and re-splicing it in change) instead of rebuilding the array
-    // and calling `tourCost` (O(n)) on it — that recompute made this loop
-    // O(n) trials x O(n) per trial = O(n^2) per (i, len), times O(n) values
-    // of i, i.e. O(n^3) per guard pass, which measured as the dominant cost
-    // of `giantTour` (~2s of a ~2.85s total at N=100 — see the perf-defect
-    // writeup this fixes; `perf.test.ts`/`giantTour.test.ts` cover the
-    // regression). The delta below is mathematically identical to
-    // `tourCost(trial) - tourCost(tour)` (same edges, same arithmetic, just
-    // without re-summing the O(n) unaffected edges), so the accept/reject
-    // decision — and therefore the tour this converges to — is unchanged;
-    // the full trial array is only ever built once an improving move is
-    // actually found and applied, not for every candidate.
+    // Or-opt: relocate segments of 1..3 using O(1) edge deltas without
+    // allocating `without` arrays — index directly into `tour` and only
+    // materialize the relocated tour when an improving move triggers.
     outer: for (let i = 0; i < n; i++) {
       for (let len = 1; len <= 3 && i + len <= n; len++) {
+        const m = n - len;
+        if (m === 0) continue;
         const segFirst = tour[i]!;
         const segLast = tour[i + len - 1]!;
-        const prev = tour[(i - 1 + n) % n]!;
-        const next = tour[(i + len) % n]!;
-        // Cost of closing the gap left by removing [i, i+len) from the cycle.
-        const removeDelta = cost(prev, next) - cost(prev, segFirst) - cost(segLast, next);
-        const without = [...tour.slice(0, i), ...tour.slice(i + len)];
-        const m = without.length;
+        const prev = tour[i === 0 ? n - 1 : i - 1]!;
+        const next = tour[i + len === n ? 0 : i + len]!;
+        const removeDelta =
+          d[prev * n + next]! - d[prev * n + segFirst]! - d[segLast * n + next]!;
+        const segLastRow = segLast * n;
         for (let pos = 0; pos <= m; pos++) {
           if (pos === i) continue;
-          const before = without[(pos - 1 + m) % m]!;
-          const after = without[pos % m]!;
-          const insertDelta = cost(before, segFirst) + cost(segLast, after) - cost(before, after);
+          const beforeIdx = pos === 0 ? m - 1 : pos - 1;
+          const afterIdx = pos === m ? 0 : pos;
+          const before = tour[beforeIdx < i ? beforeIdx : beforeIdx + len]!;
+          const after = tour[afterIdx < i ? afterIdx : afterIdx + len]!;
+          const insertDelta =
+            d[before * n + segFirst]! + d[segLastRow + after]! - d[before * n + after]!;
           if (removeDelta + insertDelta < -1e-9) {
-            const seg = tour.slice(i, i + len);
-            tour = [...without.slice(0, pos), ...seg, ...without.slice(pos)];
+            let w = 0;
+            for (let u = 0; u < pos; u++) nextTour[w++] = tour[u < i ? u : u + len]!;
+            for (let u = 0; u < len; u++) nextTour[w++] = tour[i + u]!;
+            for (let u = pos; u < m; u++) nextTour[w++] = tour[u < i ? u : u + len]!;
+            const tmp = tour;
+            tour = nextTour;
+            nextTour = tmp;
             improved = true;
             break outer;
           }
@@ -125,35 +138,33 @@ function localSearch(
   return tour;
 }
 
-function nearestNeighbour(
-  n: number,
-  start: number,
-  cost: (i: number, j: number) => number,
-): number[] {
-  const visited = new Array<boolean>(n).fill(false);
-  const tour: number[] = [start];
-  visited[start] = true;
+function nearestNeighbour(n: number, start: number, d: Float64Array): Int32Array {
+  const visited = new Uint8Array(n);
+  const tour = new Int32Array(n);
+  tour[0] = start;
+  visited[start] = 1;
   let cur = start;
   for (let step = 1; step < n; step++) {
     let bestJ = -1;
     let bestC = Number.POSITIVE_INFINITY;
+    const row = cur * n;
     for (let j = 0; j < n; j++) {
-      if (!visited[j] && cost(cur, j) < bestC) {
-        bestC = cost(cur, j);
+      if (!visited[j] && d[row + j]! < bestC) {
+        bestC = d[row + j]!;
         bestJ = j;
       }
     }
-    visited[bestJ] = true;
-    tour.push(bestJ);
+    visited[bestJ] = 1;
+    tour[step] = bestJ;
     cur = bestJ;
   }
   return tour;
 }
 
-function tourCost(tour: number[], cost: (i: number, j: number) => number): number {
+function tourCost(tour: Int32Array, n: number, d: Float64Array): number {
   let sum = 0;
-  for (let i = 0; i < tour.length; i++) {
-    sum += cost(tour[i]!, tour[(i + 1) % tour.length]!);
+  for (let i = 0; i < n; i++) {
+    sum += d[tour[i]! * n + tour[i + 1 === n ? 0 : i + 1]!]!;
   }
   return sum;
 }
