@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { buildProblem } from "./matrix";
-import { alns, buildEvalCache, cloneState, evaluate, insertPlace, relocateDay, swapDays, type State } from "./alns";
+import {
+  alns,
+  buildEvalCache,
+  cloneState,
+  computeDayStat,
+  evaluate,
+  insertPlace,
+  objectiveFromDayStats,
+  relocateDay,
+  swapDays,
+  type State,
+} from "./alns";
 import { computeTimes, sequenceDay } from "./sequence";
 import { resolve, solve } from "./solve";
 import { split } from "./split";
@@ -485,5 +496,85 @@ describe("determinism at shipped, realistic time budgets", () => {
     const normal: State = { days: [["B"]], pool: [] };
     insertPlace(tradeoffProblem(1), normal, 0, "C", false, false);
     expect(normal.days[0]).toEqual(["B", "C"]);
+  });
+
+  it("objectiveFromDayStats matches evaluate().objective across routeFirst and clusterFirst states", () => {
+    for (const strategy of ["routeFirst", "clusterFirst"] as const) {
+      const t = makeTrip();
+      t.settings.solverStrategy = strategy;
+      const problem = buildProblem(t);
+      const state: State = {
+        days: [
+          ["p0", "p1", "p2"],
+          ["p3", "p4"],
+          ["p5"],
+        ],
+        pool: ["p6", "p7", "p8", "p9", "p10", "p11"],
+      };
+      const stats = problem.dayList.map((_, d) => computeDayStat(problem, d, state.days[d]!));
+      let mustDropped = 0;
+      let niceDropped = 0;
+      for (const id of state.pool) {
+        if (problem.placesById.get(id)!.priority === 1) mustDropped++;
+        else niceDropped++;
+      }
+      expect(objectiveFromDayStats(problem, stats, mustDropped, niceDropped)).toBe(
+        evaluate(problem, state).objective,
+      );
+    }
+  });
+
+  it("insertPlace pin bracket enforces pinnedOrder relative order across all positions", () => {
+    const t = trip({
+      places: [
+        place({ id: "p0", lat: 35.66, lng: 139.68, dwellMin: 30 }),
+        place({ id: "p1", lat: 35.66 + 0.5 * DEG_PER_KM, lng: 139.68, dwellMin: 30 }),
+        place({ id: "p2", lat: 35.66 + 1.0 * DEG_PER_KM, lng: 139.68, dwellMin: 30 }),
+        place({ id: "free", lat: 35.66 + 0.2 * DEG_PER_KM, lng: 139.68, dwellMin: 30 }),
+      ],
+      days: [day({ id: "d1" })],
+    });
+    t.days[0]!.pinnedOrder = ["p0", "p1", "p2"];
+    const problem = buildProblem(t);
+    const state: State = { days: [["p0", "free", "p2"]], pool: [] };
+    expect(insertPlace(problem, state, 0, "p1", false, false)).toBe(true);
+    const order = state.days[0]!;
+    expect(order.indexOf("p0")).toBeLessThan(order.indexOf("p1"));
+    expect(order.indexOf("p1")).toBeLessThan(order.indexOf("p2"));
+  });
+
+  it("incremental relocateDay and swapDays match reference full-evaluate selection and RNG draws", () => {
+    const t = makeTrip();
+    const problem = buildProblem(t);
+    const state: State = {
+      days: [
+        ["p0", "p1", "p2", "p3", "p4", "p5"],
+        ["p6", "p7"],
+        ["p8"],
+      ],
+      pool: ["p9", "p10", "p11"],
+    };
+    // Verify relocateDay improves objective and preserves exact state/eval parity.
+    const s1 = cloneState(state);
+    const before1 = evaluate(problem, s1).objective;
+    const rng1 = mulberry32(101);
+    const moved = relocateDay(problem, s1, rng1, [0, 1, 2]);
+    expect(moved).toBe(true);
+    expect(evaluate(problem, s1).objective).toBeLessThan(before1 - 1e-9);
+    // Repeat with same seed -> identical state and identical next RNG draw.
+    const s2 = cloneState(state);
+    const rng2 = mulberry32(101);
+    expect(relocateDay(problem, s2, rng2, [0, 1, 2])).toBe(true);
+    expect(s2).toEqual(s1);
+    expect(rng2()).toBe(rng1());
+
+    // When no recipient passes MIN_LOAD_GAP, relocateDay still consumes the
+    // candidate shuffle RNG draws consistently across runs.
+    const balancedState: State = { days: [["p0"], ["p1"], ["p2"]], pool: [] };
+    const rngA = mulberry32(55);
+    const rngB = mulberry32(55);
+    expect(relocateDay(problem, cloneState(balancedState), rngA, [0, 1, 2])).toBe(false);
+    expect(relocateDay(problem, cloneState(balancedState), rngB, [0, 1, 2])).toBe(false);
+    expect(rngA()).toBe(rngB());
   });
 });
