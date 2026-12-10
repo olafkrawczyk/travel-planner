@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -79,10 +80,9 @@ export function MobileTripScreen() {
   const solving = useStore((s) => s.solving);
   const dirty = useStore((s) => s.dirty);
   const pendingChanges = useStore((s) => s.pendingChanges);
-  const saveState = useStore((s) => s.saveState);
-  const saveError = useStore((s) => s.saveError);
-  const past = useStore((s) => s.past);
-  const future = useStore((s) => s.future);
+  const saveError = useStore((s) => (s.saveState === "error" ? (s.saveError ?? "unknown") : null));
+  const canUndo = useStore((s) => s.past.length > 0);
+  const canRedo = useStore((s) => s.future.length > 0);
   const mutateTrip = useStore((s) => s.mutateTrip);
   const undo = useStore((s) => s.undo);
   const redo = useStore((s) => s.redo);
@@ -118,6 +118,7 @@ export function MobileTripScreen() {
   }, []);
   const topBarRef = useRef<HTMLElement>(null);
   const sheetRef = useRef<HTMLElement>(null);
+  const fabRef = useRef<HTMLButtonElement>(null);
   const peekRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const [layout, setLayout] = useState({ viewportH: 0, topBarH: 0, peekH: FALLBACK_PEEK_PX, sheetW: 0 });
@@ -159,10 +160,19 @@ export function MobileTripScreen() {
     full: snapHeightPx("full", layout.viewportH, layout.topBarH, layout.peekH),
   };
 
-  // Live drag height (px) while the handle is being dragged; null when settled.
-  const [dragHeight, setDragHeight] = useState<number | null>(null);
+  // Live drag height lives in a ref and updates GPU-composited transforms via
+  // rAF so dragging produces zero React re-renders; React commits on pointerup.
+  const dragHeightRef = useRef<number | null>(null);
+  const dragRafRef = useRef<number | null>(null);
   const dragRef = useRef<{ startY: number; startH: number; lastY: number; lastT: number; v: number; moved: boolean } | null>(null);
-  const sheetHeight = dragHeight ?? heights[snap];
+  const sheetHeight = heights[snap];
+
+  useEffect(
+    () => () => {
+      if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
+    },
+    [],
+  );
 
   // Tell the map how much of it the sheet/panel covers, so fitted days stay
   // visible. At "full" the map is hidden anyway — keep the half inset (a full
@@ -211,18 +221,32 @@ export function MobileTripScreen() {
 
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   const closePage = useCallback(() => setPage(null), []);
+  const openDaySettings = useCallback((i: number) => setPage({ daySettings: i }), []);
+  const selectDay = useCallback(
+    (i: number) => {
+      setSelectedDayIndex(i);
+      const day = useStore.getState().currentTrip?.days[i];
+      if (day) focusDay(day.id);
+    },
+    [focusDay],
+  );
+  const applyDragTransform = useCallback((h: number, fullH: number) => {
+    if (sheetRef.current) sheetRef.current.style.transform = `translateY(${fullH - h}px)`;
+    if (fabRef.current) fabRef.current.style.transform = `translateY(${-h}px)`;
+  }, []);
 
-  if (!trip) return null;
-  const dayIndex = Math.min(selectedDayIndex, Math.max(0, trip.days.length - 1));
-  const peek = computePeek({ trip, itinerary, dayIndex, todayIso, dirty });
+  const dayIndex = trip ? Math.min(selectedDayIndex, Math.max(0, trip.days.length - 1)) : 0;
+  const placeById = useMemo(() => new Map((trip?.places ?? []).map((p) => [p.id, p])), [trip?.places]);
+  const visitedSet = useMemo(() => new Set(trip?.visitedPlaceIds ?? []), [trip?.visitedPlaceIds]);
+  const peek = useMemo(
+    () => (trip ? computePeek({ trip, itinerary, dayIndex, todayIso, dirty }) : null),
+    [trip, itinerary, dayIndex, todayIso, dirty],
+  );
+
+  if (!trip || !peek) return null;
+  const nextStopIndex = peek.kind === "next" ? peek.stopIndex : -1;
   const stats = itinerary?.stats;
   const carOnly = trip.settings.carOnly ?? false;
-
-  function selectDay(i: number) {
-    setSelectedDayIndex(i);
-    const day = trip!.days[i];
-    if (day) focusDay(day.id);
-  }
 
   function setCarOnly(value: boolean) {
     mutateTrip((draft) => {
@@ -252,6 +276,15 @@ export function MobileTripScreen() {
   }
 
   // ---- Sheet handle: tap cycles snaps, drag + release snaps by velocity ----
+  function finishDrag(nextSnap: Snap) {
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    sheetRef.current?.classList.remove("dragging");
+    dragHeightRef.current = null;
+    applyDragTransform(heights[nextSnap], heights.full);
+  }
   function handlePointerDown(e: ReactPointerEvent<HTMLDivElement>) {
     e.currentTarget.setPointerCapture(e.pointerId);
     const now = e.timeStamp;
@@ -261,32 +294,44 @@ export function MobileTripScreen() {
     const d = dragRef.current;
     if (!d) return;
     if (!d.moved && Math.abs(e.clientY - d.startY) < TAP_SLOP_PX) return;
-    d.moved = true;
+    if (!d.moved) {
+      d.moved = true;
+      sheetRef.current?.classList.add("dragging");
+    }
     const dt = e.timeStamp - d.lastT;
     // Positive velocity = sheet growing = finger moving up.
     if (dt > 0) d.v = (d.lastY - e.clientY) / dt;
     d.lastY = e.clientY;
     d.lastT = e.timeStamp;
-    const h = d.startH + (d.startY - e.clientY);
-    setDragHeight(Math.min(heights.full, Math.max(heights.peek, h)));
+    const h = Math.min(heights.full, Math.max(heights.peek, d.startH + (d.startY - e.clientY)));
+    dragHeightRef.current = h;
+    if (dragRafRef.current === null) {
+      const fullH = heights.full;
+      dragRafRef.current = requestAnimationFrame(() => {
+        dragRafRef.current = null;
+        if (dragHeightRef.current !== null) applyDragTransform(dragHeightRef.current, fullH);
+      });
+    }
   }
   function handlePointerUp(e: ReactPointerEvent<HTMLDivElement>) {
     const d = dragRef.current;
     dragRef.current = null;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     if (!d) return;
+    let nextSnap: Snap;
     if (!d.moved) {
-      setSnap(tapSnap(snap));
+      nextSnap = tapSnap(snap);
     } else {
       // A pause before lifting the finger is not a flick.
       const v = e.timeStamp - d.lastT > 100 ? 0 : d.v;
-      setSnap(releaseSnap(dragHeight ?? d.startH, v, heights));
+      nextSnap = releaseSnap(dragHeightRef.current ?? d.startH, v, heights);
     }
-    setDragHeight(null);
+    finishDrag(nextSnap);
+    setSnap(nextSnap);
   }
   function handlePointerCancel() {
     dragRef.current = null;
-    setDragHeight(null);
+    finishDrag(snap);
   }
   function handleHandleKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
     const i = SNAP_ORDER.indexOf(snap);
@@ -311,8 +356,8 @@ export function MobileTripScreen() {
           <h1 className="phone-trip-name" title={trip.name}>{trip.name}</h1>
           {solving && <span className="spinner" role="status" aria-label="Planning…" title="Solver running" />}
           <SyncBadge />
-          {saveState === "error" && (
-            <span className="phone-save-error" role="img" aria-label={`Not saved: ${saveError ?? ""}`} title={`Not saved: ${saveError ?? ""}`} />
+          {saveError !== null && (
+            <span className="phone-save-error" role="img" aria-label={`Not saved: ${saveError}`} title={`Not saved: ${saveError}`} />
           )}
           <button
             type="button"
@@ -333,9 +378,10 @@ export function MobileTripScreen() {
 
           {(isLandscape || snap !== "full") && (
             <button
+              ref={fabRef}
               type="button"
               className="phone-fab"
-              style={isLandscape ? undefined : { bottom: sheetHeight + 12 }}
+              style={isLandscape ? undefined : { bottom: 12, transform: `translateY(${-sheetHeight}px)` }}
               onClick={() => setPage("addPlace")}
               aria-label="Add place"
             >
@@ -345,8 +391,12 @@ export function MobileTripScreen() {
 
           <section
             ref={sheetRef}
-            className={"phone-sheet" + (dragHeight !== null ? " dragging" : "") + (snap === "full" ? " full" : "")}
-            style={isLandscape ? undefined : { height: sheetHeight }}
+            className={"phone-sheet" + (snap === "full" ? " full" : "")}
+            style={
+              isLandscape
+                ? undefined
+                : { height: heights.full, transform: `translateY(${heights.full - sheetHeight}px)` }
+            }
             aria-label="Itinerary"
           >
             <div className="phone-sheet-peek" ref={peekRef}>
@@ -379,83 +429,90 @@ export function MobileTripScreen() {
                 </div>
               )}
               <DayChips days={trip.days} selectedIndex={dayIndex} todayIso={todayIso} onSelect={selectDay} />
-              <PeekCard peek={peek} trip={trip} dayIndex={dayIndex} solving={solving} onRegenerate={regenerate} />
+              <PeekCard peek={peek} placeById={placeById} carOnly={carOnly} dayIndex={dayIndex} solving={solving} onRegenerate={regenerate} />
             </div>
             <div className="phone-sheet-body">
               <PhoneDayList
                 dayIndex={dayIndex}
-                onOpenDaySettings={(i) => setPage({ daySettings: i })}
-                onEditPlace={(id) => openPlaceEditor(id)}
+                nextStopIndex={nextStopIndex}
+                placeById={placeById}
+                visitedSet={visitedSet}
+                onOpenDaySettings={openDaySettings}
+                onEditPlace={openPlaceEditor}
               />
             </div>
           </section>
         </div>
 
         <ActionSheet open={menuOpen} onClose={closeMenu} title="Trip menu">
-          <div className="action-sheet-info tnum">
-            {stats ? (
-              <>
-                <span>
-                  <strong>{formatDuration(stats.totalTravelMin)}</strong> travel
-                </span>
-                <span>
-                  <strong>{formatDuration(stats.totalWaitMin)}</strong> wait
-                </span>
-              </>
-            ) : (
-              <span>Planning…</span>
-            )}
-          </div>
-          <div className="action-sheet-item mode-toggle" role="radiogroup" aria-label="Travel mode">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={!carOnly}
-              className={"mode-toggle-option" + (!carOnly ? " active" : "")}
-              onClick={() => setCarOnly(false)}
-            >
-              Walk
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={carOnly}
-              className={"mode-toggle-option" + (carOnly ? " active" : "")}
-              onClick={() => setCarOnly(true)}
-            >
-              Car
-            </button>
-          </div>
-          <button type="button" className="action-sheet-item" onClick={undo} disabled={past.length === 0}>
-            Undo
-          </button>
-          <button type="button" className="action-sheet-item" onClick={redo} disabled={future.length === 0}>
-            Redo
-          </button>
-          <button type="button" className="action-sheet-item" onClick={act(regenerate)} disabled={solving}>
-            Regenerate
-          </button>
-          <button
-            type="button"
-            className="action-sheet-item"
-            onClick={act(() => generateUsingClusterFirst({ mutateTrip, regenerate }))}
-            disabled={solving}
-          >
-            Generate using clusterFirst
-          </button>
-          <button type="button" className="action-sheet-item" onClick={act(() => setPage("stays"))}>
-            Stays &amp; rentals
-            <ChevronRightIcon />
-          </button>
-          <button type="button" className="action-sheet-item" onClick={act(() => void handleShare())}>
-            Share
-          </button>
-          <button type="button" className="action-sheet-item" onClick={act(() => void handleExport())}>
-            Export JSON
-          </button>
-          <button type="button" className="action-sheet-item" onClick={act(() => fileRef.current?.click())}>
-            Import…
-          </button>
+          {menuOpen && (
+            <>
+              <div className="action-sheet-info tnum">
+                {stats ? (
+                  <>
+                    <span>
+                      <strong>{formatDuration(stats.totalTravelMin)}</strong> travel
+                    </span>
+                    <span>
+                      <strong>{formatDuration(stats.totalWaitMin)}</strong> wait
+                    </span>
+                  </>
+                ) : (
+                  <span>Planning…</span>
+                )}
+              </div>
+              <div className="action-sheet-item mode-toggle" role="radiogroup" aria-label="Travel mode">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={!carOnly}
+                  className={"mode-toggle-option" + (!carOnly ? " active" : "")}
+                  onClick={() => setCarOnly(false)}
+                >
+                  Walk
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={carOnly}
+                  className={"mode-toggle-option" + (carOnly ? " active" : "")}
+                  onClick={() => setCarOnly(true)}
+                >
+                  Car
+                </button>
+              </div>
+              <button type="button" className="action-sheet-item" onClick={undo} disabled={!canUndo}>
+                Undo
+              </button>
+              <button type="button" className="action-sheet-item" onClick={redo} disabled={!canRedo}>
+                Redo
+              </button>
+              <button type="button" className="action-sheet-item" onClick={act(regenerate)} disabled={solving}>
+                Regenerate
+              </button>
+              <button
+                type="button"
+                className="action-sheet-item"
+                onClick={act(() => generateUsingClusterFirst({ mutateTrip, regenerate }))}
+                disabled={solving}
+              >
+                Generate using clusterFirst
+              </button>
+              <button type="button" className="action-sheet-item" onClick={act(() => setPage("stays"))}>
+                Stays &amp; rentals
+                <ChevronRightIcon />
+              </button>
+              <button type="button" className="action-sheet-item" onClick={act(() => void handleShare())}>
+                Share
+              </button>
+              <button type="button" className="action-sheet-item" onClick={act(() => void handleExport())}>
+                Export JSON
+              </button>
+              <button type="button" className="action-sheet-item" onClick={act(() => fileRef.current?.click())}>
+                Import…
+              </button>
+            </>
+          )}
         </ActionSheet>
         <input
           ref={fileRef}

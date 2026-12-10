@@ -1,4 +1,4 @@
-import { useEffect, useRef, type CSSProperties } from "react";
+import { memo, useEffect, useRef, type CSSProperties } from "react";
 import type { Trip } from "@app/domain";
 import { dayColor } from "../../store";
 
@@ -10,7 +10,7 @@ function shortDate(date: string): string {
 
 /** Horizontal, scrollable day picker for the phone sheet. Each chip's number
  *  badge uses the day's map colour; today's chip says "Today". */
-export function DayChips({
+export const DayChips = memo(function DayChips({
   days,
   selectedIndex,
   todayIso,
@@ -57,4 +57,4 @@ export function DayChips({
       </div>
     </div>
   );
-}
+});
