@@ -44,4 +44,22 @@ describe("giantTour", () => {
     const one = buildProblem(trip({ places: [place({ lat: 1, lng: 1, id: "solo" })], days: [{ id: "d1" }] }));
     expect(giantTour(one)).toEqual(["solo"]);
   });
+
+  it("handles 2- and 3-place tours and asymmetric overrides cleanly", () => {
+    const places = [
+      place({ lat: 0, lng: 0, id: "a" }),
+      place({ lat: 0, lng: 5 * DEG_PER_KM, id: "b" }),
+      place({ lat: 5 * DEG_PER_KM, lng: 0, id: "c" }),
+    ];
+    const problem = buildProblem(
+      trip({
+        places,
+        days: [{ id: "d1" }],
+        travelOverrides: [{ fromId: "a", toId: "c", minutes: 1, symmetric: false }],
+      }),
+    );
+    const tour = giantTour(problem);
+    expect(tour).toHaveLength(3);
+    expect(new Set(tour)).toEqual(new Set(["a", "b", "c"]));
+  });
 });
