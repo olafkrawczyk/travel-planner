@@ -21,13 +21,31 @@ export interface GeoCache {
   set(key: string, value: GeoResult[]): void | Promise<void>;
 }
 
-/** Simple in-memory cache used when no persistent cache is supplied. */
+/** Bounded in-memory LRU cache used when no persistent cache is supplied. */
 export class MemoryGeoCache implements GeoCache {
   private map = new Map<string, GeoResult[]>();
-  get(key: string): GeoResult[] | undefined {
-    return this.map.get(key);
+  private maxEntries: number;
+
+  constructor(maxEntries = 200) {
+    this.maxEntries = Math.max(1, maxEntries);
   }
+
+  get(key: string): GeoResult[] | undefined {
+    const value = this.map.get(key);
+    if (value === undefined) return undefined;
+    // Refresh LRU position.
+    this.map.delete(key);
+    this.map.set(key, value);
+    return value;
+  }
+
   set(key: string, value: GeoResult[]): void {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    } else if (this.map.size >= this.maxEntries) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) this.map.delete(oldest);
+    }
     this.map.set(key, value);
   }
 }
@@ -38,6 +56,8 @@ export interface PhotonClientOptions {
   cache?: GeoCache;
   /** Debounce window in ms (default 300). */
   debounceMs?: number;
+  /** Per-request timeout in ms (default 10000). */
+  timeoutMs?: number;
   /** Identifying app name sent as User-Agent/From where the environment allows. */
   appName?: string;
   contactEmail?: string;
@@ -48,6 +68,7 @@ export interface PhotonClientOptions {
 
 const DEFAULT_BASE = "https://photon.komoot.io";
 const DEFAULT_DEBOUNCE_MS = 300;
+const DEFAULT_TIMEOUT_MS = 10_000;
 
 interface PhotonFeature {
   geometry: { coordinates: [number, number] };
@@ -83,6 +104,7 @@ export class PhotonClient {
   private cache: GeoCache;
   private baseUrl: string;
   private debounceMs: number;
+  private timeoutMs: number;
   private lang: string;
   private fetchFn: typeof fetch;
   private appName: string;
@@ -94,6 +116,7 @@ export class PhotonClient {
     this.baseUrl = opts.baseUrl ?? DEFAULT_BASE;
     this.cache = opts.cache ?? new MemoryGeoCache();
     this.debounceMs = opts.debounceMs ?? DEFAULT_DEBOUNCE_MS;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.lang = opts.lang ?? "en";
     this.appName = opts.appName ?? "travel-planner";
     this.contactEmail = opts.contactEmail;
@@ -102,14 +125,15 @@ export class PhotonClient {
 
   /** Debounced search: resolves with cached results immediately when available. */
   search(query: string, limit = 10): Promise<GeoResult[]> {
-    const key = `${this.lang}:${limit}:${query}`;
+    const normalized = query.trim().toLowerCase();
+    const key = `${this.lang}:${limit}:${normalized}`;
     const cached = this.cache.get(key);
     if (Array.isArray(cached)) return Promise.resolve(cached);
     if (cached) {
       // Async cache: honour its promise before enqueueing a network request.
-      return Promise.resolve(cached).then((awaited) => awaited ?? this.enqueue(key, query, limit));
+      return Promise.resolve(cached).then((awaited) => awaited ?? this.enqueue(key, normalized, limit));
     }
-    return this.enqueue(key, query, limit);
+    return this.enqueue(key, normalized, limit);
   }
 
   /**
@@ -149,7 +173,7 @@ export class PhotonClient {
     } catch {
       /* browsers ignore UA overrides; servers/CLI honour them */
     }
-    const res = await this.fetchFn(url, { headers });
+    const res = await this.fetchFn(url, { headers, signal: AbortSignal.timeout(this.timeoutMs) });
     if (!res.ok) throw new Error(`Photon search failed: ${res.status}`);
     const results = toResults(await res.json());
     this.cache.set(cacheKey, results);

@@ -69,6 +69,21 @@ interface OsrmTableResponse {
   durations?: unknown;
 }
 
+/** Stable default fetch wrapper so production OsrmClient instances share one WeakMap bucket. */
+const defaultFetch: typeof fetch = (url, init) => fetch(url, init);
+
+/** Concurrent in-flight `/table` requests keyed by fetchFn → URL. */
+const inFlightTables = new WeakMap<typeof fetch, Map<string, Promise<number[][]>>>();
+
+function getInFlightTables(fetchFn: typeof fetch): Map<string, Promise<number[][]>> {
+  let map = inFlightTables.get(fetchFn);
+  if (!map) {
+    map = new Map();
+    inFlightTables.set(fetchFn, map);
+  }
+  return map;
+}
+
 export class OsrmClient {
   private baseUrl: string;
   private profile: string;
@@ -80,14 +95,15 @@ export class OsrmClient {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.profile = opts.profile ?? DEFAULT_PROFILE;
     this.maxNodes = opts.maxNodes ?? DEFAULT_MAX_NODES;
-    this.fetchFn = opts.fetchFn ?? ((url, init) => fetch(url, init));
+    this.fetchFn = opts.fetchFn ?? defaultFetch;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
   /**
    * Fetch an N×N travel-time matrix (minutes, rounded to 1 decimal) for the
    * given coordinates, in input order: result[i][j] is minutes from
-   * coords[i] to coords[j].
+   * coords[i] to coords[j]. Concurrent calls for the same URL and fetchFn
+   * share a single in-flight network request.
    */
   async fetchTable(coords: LatLng[]): Promise<number[][]> {
     if (coords.length > this.maxNodes) {
@@ -101,6 +117,18 @@ export class OsrmClient {
     const coordStr = coordList(coords);
     const url = `${this.baseUrl}/table/v1/${this.profile}/${coordStr}?annotations=duration`;
 
+    const inFlight = getInFlightTables(this.fetchFn);
+    const existing = inFlight.get(url);
+    if (existing) return existing;
+
+    const promise = this.fetchTableNow(url, coords.length).finally(() => {
+      if (inFlight.get(url) === promise) inFlight.delete(url);
+    });
+    inFlight.set(url, promise);
+    return promise;
+  }
+
+  private async fetchTableNow(url: string, n: number): Promise<number[][]> {
     let res: Response;
     try {
       res = await this.fetchFn(url, { signal: AbortSignal.timeout(this.timeoutMs) });
@@ -118,7 +146,7 @@ export class OsrmClient {
     } catch (err) {
       throw new OsrmError("malformed", "OSRM response is not valid JSON", { cause: err });
     }
-    return parseDurations(json, coords.length);
+    return parseDurations(json, n);
   }
 
   /**

@@ -383,4 +383,13 @@ describe("LocalRepository share sync metadata", () => {
     const { trips } = await upgraded.list();
     expect(trips.map((t) => t.id)).toEqual(["trip_1"]);
   });
+
+  it("importTrip stores an already-parsed trip under a fresh id without mutating input", async () => {
+    const raw = parseTrip(sampleTrip("orig_id"));
+    const imported = await repo.importTrip(raw);
+    expect(raw.id).toBe("orig_id");
+    expect(imported.id).not.toBe("orig_id");
+    expect(await repo.get(imported.id)).toEqual(imported);
+    await expect(repo.importTrip(null)).rejects.toThrow(RepositoryError);
+  });
 });

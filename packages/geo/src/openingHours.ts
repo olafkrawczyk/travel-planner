@@ -71,46 +71,75 @@ export function expandOpeningHours(expr: string, dates: string[]): OpeningHoursE
   }
 
   if (dates.length === 0) return {};
-  const from = startOfDay(dates[0]!);
-  const to = nextMidnight(startOfDay(dates[dates.length - 1]!));
-  let allIntervals: [Date, Date, boolean, string | undefined][];
-  try {
-    allIntervals = oh.getOpenIntervals(from, to);
-  } catch {
-    // e.g. "PH off" without a country/position context.
-    return null;
-  }
-  // `unknown === true` intervals (e.g. "Mo-Su unknown", "Sa off \"call\"")
-  // say nothing about being open — never treat them as open windows.
-  const intervals = allIntervals.filter(([, , unknown]) => !unknown);
-  // Only unknown state on every date: there is nothing usable to propose,
-  // and an empty record would wrongly claim "closed on every date".
-  if (intervals.length === 0 && allIntervals.length > 0) return null;
 
-  const result: Record<string, TimeWindow[]> = {};
+  const dayBounds: { date: string; lo: number; hi: number }[] = new Array(dates.length);
+  let datesSorted = true;
+  let minLo = Infinity;
+  let maxHi = -Infinity;
   for (let i = 0; i < dates.length; i++) {
     const date = dates[i]!;
     const dayStart = startOfDay(date);
     const lo = dayStart.getTime();
     const hi = nextMidnight(dayStart).getTime();
-    // Clip every interval to this day's bounds (overnight windows split).
-    const clipped: [number, number][] = [];
-    for (const [start, end] of intervals) {
-      const s = Math.max(start.getTime(), lo);
-      const e = Math.min(end.getTime(), hi);
+    dayBounds[i] = { date, lo, hi };
+    if (i > 0 && lo < dayBounds[i - 1]!.lo) datesSorted = false;
+    if (lo < minLo) minLo = lo;
+    if (hi > maxHi) maxHi = hi;
+  }
+
+  let allIntervals: [Date, Date, boolean, string | undefined][];
+  try {
+    allIntervals = oh.getOpenIntervals(new Date(minLo), new Date(maxHi));
+  } catch {
+    // e.g. "PH off" without a country/position context.
+    return null;
+  }
+
+  // `unknown === true` intervals (e.g. "Mo-Su unknown", "Sa off \"call\"")
+  // say nothing about being open — never treat them as open windows.
+  const spans: [number, number][] = [];
+  let spansSorted = true;
+  let prevStart = -Infinity;
+  for (let i = 0; i < allIntervals.length; i++) {
+    const [start, end, unknown] = allIntervals[i]!;
+    if (unknown) continue;
+    const s = start.getTime();
+    const e = end.getTime();
+    if (s < prevStart) spansSorted = false;
+    prevStart = s;
+    spans.push([s, e]);
+  }
+  // Only unknown state on every date: there is nothing usable to propose,
+  // and an empty record would wrongly claim "closed on every date".
+  if (spans.length === 0 && allIntervals.length > 0) return null;
+  if (!spansSorted) spans.sort((a, b) => a[0] - b[0]);
+  if (!datesSorted) dayBounds.sort((a, b) => a.lo - b.lo);
+
+  const result: Record<string, TimeWindow[]> = {};
+  let cursor = 0;
+  for (let i = 0; i < dayBounds.length; i++) {
+    const { date, lo, hi } = dayBounds[i]!;
+    // Advance past intervals that ended on or before this day started.
+    while (cursor < spans.length && spans[cursor]![1] <= lo) cursor++;
+    // Clip & merge overlapping/adjacent intervals in one pass (spans are sorted by start).
+    const cap = hi - 60_000;
+    const merged: [number, number][] = [];
+    for (let j = cursor; j < spans.length; j++) {
+      const span = spans[j]!;
+      if (span[0] >= hi) break;
+      const s = span[0] > lo ? span[0] : lo;
+      const e = span[1] < hi ? span[1] : hi;
       if (e <= s) continue;
       // Cap at one minute before midnight: stored times are HH:mm ≤ 23:59.
-      clipped.push([s, Math.min(e, hi - 60_000)]);
-    }
-    if (clipped.length === 0) continue;
-    // Sort and merge overlapping/adjacent intervals per date.
-    clipped.sort((a, b) => a[0] - b[0]);
-    const merged: [number, number][] = [];
-    for (const [s, e] of clipped) {
+      const cappedE = e < cap ? e : cap;
       const last = merged[merged.length - 1];
-      if (last && s <= last[1]) last[1] = Math.max(last[1], e);
-      else merged.push([s, e]);
+      if (last && s <= last[1]) {
+        if (cappedE > last[1]) last[1] = cappedE;
+      } else {
+        merged.push([s, cappedE]);
+      }
     }
+    if (merged.length === 0) continue;
     result[date] = merged.map(([s, e]) => ({
       start: hhmm(new Date(s)),
       end: hhmm(new Date(e)),
@@ -127,7 +156,18 @@ type DateState = "closed" | TimeWindow[];
 const WEEKDAYS: readonly Weekday[] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
 function stateKey(state: DateState): string {
-  return state === "closed" ? "closed" : JSON.stringify(state);
+  if (state === "closed") return "closed";
+  if (state.length === 1) {
+    const w = state[0]!;
+    return `${w.start}-${w.end}`;
+  }
+  let key = "";
+  for (let i = 0; i < state.length; i++) {
+    const w = state[i]!;
+    if (i > 0) key += ",";
+    key += `${w.start}-${w.end}`;
+  }
+  return key;
 }
 
 function toDayPattern(state: DateState): DayPattern {
@@ -175,63 +215,76 @@ export function deriveWeeklyProposal(
 ): WeeklyProposal | null {
   if (expansion === null) return null;
 
-  const actualByDate = new Map<string, DateState>();
-  for (const date of dates) {
-    const windows = expansion[date];
-    actualByDate.set(date, windows && windows.length > 0 ? windows : "closed");
+  interface DateInfo {
+    date: string;
+    wd: Weekday;
+    state: DateState;
+    key: string;
+  }
+  interface Tally {
+    key: string;
+    state: DateState;
+    count: number;
+    firstIndex: number;
   }
 
-  const datesByWeekday = new Map<Weekday, string[]>();
-  for (const date of dates) {
+  const perDate: DateInfo[] = new Array(dates.length);
+  const countsByWeekday = new Map<Weekday, Map<string, Tally>>();
+
+  // Single pass over dates: cache (weekday, key, state) and tally counts per weekday.
+  for (let i = 0; i < dates.length; i++) {
+    const date = dates[i]!;
     const wd = weekdayOf(date);
-    const list = datesByWeekday.get(wd);
-    if (list) list.push(date);
-    else datesByWeekday.set(wd, [date]);
+    const windows = expansion[date];
+    const state: DateState = windows && windows.length > 0 ? windows : "closed";
+    const key = stateKey(state);
+    perDate[i] = { date, wd, state, key };
+
+    let counts = countsByWeekday.get(wd);
+    if (!counts) {
+      counts = new Map();
+      countsByWeekday.set(wd, counts);
+    }
+    const entry = counts.get(key);
+    if (entry) entry.count++;
+    else counts.set(key, { key, state, count: 1, firstIndex: i });
   }
 
   const weekly = {} as WeeklyPattern;
   const chosenKeyByWeekday = new Map<Weekday, string>();
 
   for (const wd of WEEKDAYS) {
-    const datesForWeekday = datesByWeekday.get(wd);
-    if (!datesForWeekday || datesForWeekday.length === 0) {
+    const counts = countsByWeekday.get(wd);
+    if (!counts || counts.size === 0) {
       weekly[wd] = { kind: "closed" };
       continue;
     }
 
-    // Tally each distinct state (by deep-equal key) among this weekday's dates.
-    const counts = new Map<string, { state: DateState; count: number; firstIndex: number }>();
-    datesForWeekday.forEach((date, idx) => {
-      const state = actualByDate.get(date)!;
-      const key = stateKey(state);
-      const entry = counts.get(key);
-      if (entry) entry.count++;
-      else counts.set(key, { state, count: 1, firstIndex: idx });
-    });
+    // Single-pass argmax: count desc; tie-break prefers "open" over "closed", then earliest firstIndex.
+    let best: Tally | undefined;
+    for (const candidate of counts.values()) {
+      if (
+        !best ||
+        candidate.count > best.count ||
+        (candidate.count === best.count &&
+          ((candidate.state !== "closed" && best.state === "closed") ||
+            ((candidate.state === "closed") === (best.state === "closed") &&
+              candidate.firstIndex < best.firstIndex)))
+      ) {
+        best = candidate;
+      }
+    }
 
-    // Sort by count desc; tie-break prefers "open" over "closed", then
-    // whichever state's first occurrence comes earliest for this weekday.
-    const ranked = Array.from(counts.entries()).map(([key, v]) => ({ key, ...v }));
-    ranked.sort((a, b) => {
-      if (b.count !== a.count) return b.count - a.count;
-      const aClosed = a.state === "closed" ? 1 : 0;
-      const bClosed = b.state === "closed" ? 1 : 0;
-      if (aClosed !== bClosed) return aClosed - bClosed;
-      return a.firstIndex - b.firstIndex;
-    });
-    const chosen = ranked[0]!;
-
-    weekly[wd] = toDayPattern(chosen.state);
-    chosenKeyByWeekday.set(wd, chosen.key);
+    weekly[wd] = toDayPattern(best!.state);
+    chosenKeyByWeekday.set(wd, best!.key);
   }
 
   const exceptions: Record<string, "closed" | TimeWindow[]> = {};
-  for (const date of dates) {
-    const wd = weekdayOf(date);
-    const actual = actualByDate.get(date)!;
-    const chosenKey = chosenKeyByWeekday.get(wd);
-    if (chosenKey !== undefined && stateKey(actual) !== chosenKey) {
-      exceptions[date] = actual;
+  for (let i = 0; i < perDate.length; i++) {
+    const info = perDate[i]!;
+    const chosenKey = chosenKeyByWeekday.get(info.wd);
+    if (chosenKey !== undefined && info.key !== chosenKey) {
+      exceptions[info.date] = info.state;
     }
   }
 

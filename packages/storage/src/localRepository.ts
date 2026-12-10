@@ -100,10 +100,16 @@ export class LocalRepository implements TripRepository {
   async put(trip: Trip, expectedRev?: number): Promise<PutResult> {
     // Validate on write as well, so corrupt data can never enter the store.
     const valid = parseTrip(trip);
+    return this.putValidated(valid, expectedRev);
+  }
+
+  private putValidated(valid: Trip, expectedRev?: number): Promise<PutResult> {
+    // Serialize outside the IndexedDB "rw" transaction so the lock is held briefly.
+    const json = JSON.stringify(valid);
     return this.db.transaction("rw", this.trips, async () => {
       const existing = await this.trips.get(valid.id);
       const result = computeNextRevision(existing?.rev, expectedRev);
-      const row: StoredRow = { id: valid.id, json: JSON.stringify(valid), rev: result.rev };
+      const row: StoredRow = { id: valid.id, json, rev: result.rev };
       if (existing?.shareId) {
         // Keep the share link; this local edit now awaits a push to the server.
         row.shareId = existing.shareId;
@@ -181,17 +187,32 @@ export class LocalRepository implements TripRepository {
   }
 
   async importJson(json: string): Promise<Trip> {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(json);
+    } catch (err) {
+      throw new RepositoryError(
+        `Import failed: ${err instanceof Error ? err.message : "file is not a valid trip"}. Existing data is unchanged.`,
+        err,
+      );
+    }
+    return this.importTrip(raw);
+  }
+
+  /** Validate an already-parsed trip object and store it under a fresh id (no double parseTrip). */
+  async importTrip(raw: unknown): Promise<Trip> {
     let trip: Trip;
     try {
-      const raw = JSON.parse(json) as Record<string, unknown>;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new Error("file is not a valid trip");
+      }
       // Always import under a fresh id — never trust (or keep) the id stored
       // in the file. `put()` upserts by id, so re-importing a file you
       // previously exported (or one someone else exported and handed you)
       // would otherwise silently overwrite an existing stored trip with no
       // confirmation. Mirrors the share-URL path (apps/web/src/App.tsx),
       // which already does this for the same reason.
-      raw.id = newTripId();
-      trip = parseTrip(raw);
+      trip = parseTrip({ ...(raw as Record<string, unknown>), id: newTripId() });
     } catch (err) {
       throw new RepositoryError(
         `Import failed: ${err instanceof Error ? err.message : "file is not a valid trip"}. Existing data is unchanged.`,
@@ -203,7 +224,7 @@ export class LocalRepository implements TripRepository {
         `Import failed: unsupported schema version ${trip.schemaVersion} (expected ${schemaVersion}).`,
       );
     }
-    await this.put(trip);
+    await this.putValidated(trip);
     return trip;
   }
 }

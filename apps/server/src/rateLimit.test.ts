@@ -34,4 +34,40 @@ describe("RateLimiter", () => {
     expect(rl.take("a").ok).toBe(false);
     expect(rl.take("b").ok).toBe(true);
   });
+
+  it("bounds bucket count to maxBuckets with LRU eviction", () => {
+    const c = clock();
+    const rl = new RateLimiter(2, 60_000, c.now, 3);
+    rl.take("a");
+    rl.take("a"); // "a" exhausted
+    rl.take("b");
+    rl.take("c");
+    expect(rl.size()).toBe(3);
+
+    // Refresh "a" so "b" becomes the oldest entry.
+    expect(rl.take("a").ok).toBe(false);
+    rl.take("d"); // triggers eviction of "b"
+    expect(rl.size()).toBe(3);
+    // "a" is still tracked and still rate-limited; "b" was evicted and gets a fresh bucket.
+    expect(rl.take("a").ok).toBe(false);
+    expect(rl.take("b").ok).toBe(true);
+    expect(rl.size()).toBe(3);
+  });
+
+  it("evicts refilled buckets at the front before evicting active buckets", () => {
+    const c = clock();
+    const rl = new RateLimiter(2, 60_000, c.now, 3);
+    rl.take("a"); // 1 token left; refills to full in 30s
+    c.advance(10_000);
+    rl.take("b");
+    rl.take("b"); // 0 tokens left; needs 60s to refill
+    rl.take("c");
+    rl.take("c"); // 0 tokens left
+    c.advance(25_000); // t=35s (< windowMs=60s so prune hasn't run), "a" is fully refilled
+    rl.take("d");
+    expect(rl.size()).toBe(3);
+    // Active exhausted buckets "b" and "c" must remain tracked (0.83 tokens < 1).
+    expect(rl.take("b").ok).toBe(false);
+    expect(rl.take("c").ok).toBe(false);
+  });
 });

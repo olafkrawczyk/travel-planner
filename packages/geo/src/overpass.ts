@@ -30,9 +30,13 @@ export interface OverpassClientOptions {
   /** Base URL override (e.g. a mirror). Defaults to the public instance. */
   baseUrl?: string;
   fetchFn?: typeof fetch;
+  /** Per-request timeout in ms (default 30000) so a hung request cannot deadlock the shared queue. */
+  timeoutMs?: number;
 }
 
 const DEFAULT_BASE = "https://overpass-api.de";
+const DEFAULT_TIMEOUT_MS = 30_000;
+const MAX_CACHE_ENTRIES = 500;
 
 /** Only the tags the app consumes today (opening-hours prefill; names for later use). */
 const RELEVANT_TAGS = ["opening_hours", "name:en", "name:ja"] as const;
@@ -68,6 +72,27 @@ let currentBackoffMs = 0;
  *  Module-level (like the queue) because the app builds a fresh client per
  *  lookup, so per-instance dedupe would never trigger. */
 const inFlight = new Map<string, Promise<FetchOutcome>>();
+/** Bounded module-level LRU cache keyed by `${baseUrl}|${canonical id}`;
+ *  null = element has no usable tags. Shared across client instances. */
+const tagCache = new Map<string, Record<string, string> | null>();
+
+function cacheGet(cacheKey: string): Record<string, string> | null | undefined {
+  if (!tagCache.has(cacheKey)) return undefined;
+  const value = tagCache.get(cacheKey)!;
+  tagCache.delete(cacheKey);
+  tagCache.set(cacheKey, value);
+  return value === null ? null : { ...value };
+}
+
+function cacheSet(cacheKey: string, value: Record<string, string> | null): void {
+  if (tagCache.has(cacheKey)) {
+    tagCache.delete(cacheKey);
+  } else if (tagCache.size >= MAX_CACHE_ENTRIES) {
+    const oldest = tagCache.keys().next().value;
+    if (oldest !== undefined) tagCache.delete(oldest);
+  }
+  tagCache.set(cacheKey, value === null ? null : { ...value });
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -129,6 +154,7 @@ export function __resetOverpassQueueForTests(): void {
   nextAllowedAt = 0;
   currentBackoffMs = 0;
   inFlight.clear();
+  tagCache.clear();
 }
 
 // --- Client -----------------------------------------------------------------
@@ -141,12 +167,12 @@ interface ParsedOsmId {
 export class OverpassClient {
   private baseUrl: string;
   private fetchFn: typeof fetch;
-  /** In-memory cache keyed by canonical osmId; null = element has no usable tags. */
-  private cache = new Map<string, Record<string, string> | null>();
+  private timeoutMs: number;
 
   constructor(opts: OverpassClientOptions = {}) {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE).replace(/\/+$/, "");
     this.fetchFn = opts.fetchFn ?? ((url, init) => fetch(url, init));
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
   /**
@@ -161,22 +187,22 @@ export class OverpassClient {
    */
   async fetchOsmTags(osmId: string): Promise<Record<string, string> | null> {
     const key = osmId.trim().toUpperCase();
-    const cached = this.cache.get(key);
+    const cacheKey = `${this.baseUrl}|${key}`;
+    const cached = cacheGet(cacheKey);
     if (cached !== undefined) return cached;
     const parsed = parseOsmId(key);
-    const flightKey = `${this.baseUrl}|${key}`;
-    let pending = inFlight.get(flightKey);
+    let pending = inFlight.get(cacheKey);
     if (!pending) {
       pending = scheduleOverpassTask(() => this.fetchNow(parsed));
-      inFlight.set(flightKey, pending);
+      inFlight.set(cacheKey, pending);
       const clear = () => {
-        if (inFlight.get(flightKey) === pending) inFlight.delete(flightKey);
+        if (inFlight.get(cacheKey) === pending) inFlight.delete(cacheKey);
       };
       pending.then(clear, clear);
     }
     const { tags, cacheable } = await pending;
-    if (cacheable) this.cache.set(key, tags);
-    return tags;
+    if (cacheable) cacheSet(cacheKey, tags);
+    return tags === null ? null : { ...tags };
   }
 
   private async fetchNow(parsed: ParsedOsmId): Promise<FetchOutcome> {
@@ -186,7 +212,10 @@ export class OverpassClient {
 
     let res: Response;
     try {
-      res = await this.fetchFn(url, { headers: { Accept: "application/json" } });
+      res = await this.fetchFn(url, {
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
     } catch (e) {
       throw new OverpassError(`Overpass request failed: ${e instanceof Error ? e.message : String(e)}`);
     }

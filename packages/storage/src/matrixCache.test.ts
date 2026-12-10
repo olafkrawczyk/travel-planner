@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 import "fake-indexeddb/auto";
 import { DexieMatrixCache, matrixCacheKey, type CachedMatrix } from "./matrixCache";
 
@@ -69,5 +69,44 @@ describe("DexieMatrixCache", () => {
     const reader = new DexieMatrixCache(name);
     expect((await reader.get(key))!.durations).toEqual([[0, 5]]);
     await reader.deleteDatabase();
+  });
+
+  it("serves hot entries from the 5-entry in-memory LRU cache without hitting Dexie", async () => {
+    const table = (cache as unknown as { cache: { get: (k: string) => Promise<CachedMatrix | undefined> } }).cache;
+    const spy = vi.spyOn(table, "get");
+
+    for (let i = 1; i <= 5; i++) {
+      await cache.put({ key: `k${i}`, durations: [[i]], fetchedAt: `2026-01-0${i}T00:00:00Z` });
+    }
+    // Hit k1 from hot cache (refreshes its LRU position so k2 becomes oldest).
+    expect((await cache.get("k1"))?.durations).toEqual([[1]]);
+    expect(spy).not.toHaveBeenCalled();
+
+    // Put k6 -> evicts k2 from the 5-entry hot cache, keeps k1 hot.
+    await cache.put({ key: "k6", durations: [[6]], fetchedAt: "2026-01-06T00:00:00Z" });
+    expect((await cache.get("k1"))?.durations).toEqual([[1]]);
+    expect(spy).not.toHaveBeenCalled();
+
+    // k2 is no longer in hot cache so it falls through to Dexie.
+    expect((await cache.get("k2"))?.durations).toEqual([[2]]);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it("cleanStale evicts entries older than maxAgeMs and trims oldest excess above maxEntries", async () => {
+    const now = Date.now();
+    const isoDaysAgo = (d: number) => new Date(now - d * 86_400_000).toISOString();
+
+    await cache.put({ key: "ancient", durations: [[1]], fetchedAt: isoDaysAgo(45) });
+    await cache.put({ key: "old", durations: [[2]], fetchedAt: isoDaysAgo(10) });
+    await cache.put({ key: "mid", durations: [[3]], fetchedAt: isoDaysAgo(5) });
+    await cache.put({ key: "fresh", durations: [[4]], fetchedAt: isoDaysAgo(1) });
+
+    // maxAgeMs = 30d removes "ancient"; maxEntries = 2 removes "old".
+    const deleted = await cache.cleanStale(2, 30 * 86_400_000);
+    expect(deleted).toBe(2);
+    expect(await cache.get("ancient")).toBeUndefined();
+    expect(await cache.get("old")).toBeUndefined();
+    expect((await cache.get("mid"))?.durations).toEqual([[3]]);
+    expect((await cache.get("fresh"))?.durations).toEqual([[4]]);
   });
 });

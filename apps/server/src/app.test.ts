@@ -185,4 +185,53 @@ describe("trips API", () => {
     const res = await app.request(`/api/trips/${ID}/events`);
     expect(res.status).toBe(404);
   });
+
+  it("GET returns valid pre-serialized JSON and POST broadcasts a pre-serialized JSON string", async () => {
+    const { json, hub } = setup();
+    await json("POST", "/api/trips", { id: ID, trip: testTrip("Kyoto") });
+
+    const got = await json("GET", `/api/trips/${ID}`);
+    expect(got.status).toBe(200);
+    expect(got.headers.get("content-type")).toContain("application/json");
+    const parsedGet = JSON.parse(await got.text()) as { trip: { name: string }; rev: number };
+    expect(parsedGet.rev).toBe(1);
+    expect(parsedGet.trip.name).toBe("Kyoto");
+
+    const received: unknown[] = [];
+    hub.subscribe(ID, "1.2.3.4", { send: (_e, d) => received.push(d) });
+    const clientId = 'client-"quoted"\\1';
+    const saveRes = await json("POST", `/api/trips/${ID}`, {
+      trip: testTrip("Osaka"),
+      baseRev: 1,
+      clientId,
+    });
+    expect(saveRes.status).toBe(200);
+    expect(received).toHaveLength(1);
+    expect(typeof received[0]).toBe("string");
+    const parsedEvent = JSON.parse(received[0] as string) as {
+      rev: number;
+      trip: { name: string };
+      clientId: string;
+    };
+    expect(parsedEvent.rev).toBe(2);
+    expect(parsedEvent.trip.name).toBe("Osaka");
+    expect(parsedEvent.clientId).toBe(clientId);
+  });
+
+  it("POST preserves 404-before-400 precedence for missing trip with invalid body", async () => {
+    const { json } = setup();
+    const missing = await json("POST", `/api/trips/${ID}`, {
+      trip: { name: "invalid" },
+      baseRev: 1,
+      clientId: "c1",
+    });
+    expect(missing.status).toBe(404);
+    await json("POST", "/api/trips", { id: ID, trip: testTrip() });
+    const invalid = await json("POST", `/api/trips/${ID}`, {
+      trip: { name: "invalid" },
+      baseRev: 1,
+      clientId: "c1",
+    });
+    expect(invalid.status).toBe(400);
+  });
 });

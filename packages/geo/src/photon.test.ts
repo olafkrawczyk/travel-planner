@@ -111,4 +111,37 @@ describe("PhotonClient", () => {
     expect(e1).toBeInstanceOf(Error);
     expect(e2).toBe(e1);
   });
+
+  it("normalizes case and surrounding whitespace in cache keys", async () => {
+    const fetchFn = vi.fn().mockImplementation(() => jsonResponse(photonPayload));
+    const client = new PhotonClient({ fetchFn, debounceMs: 0 });
+    const first = client.search("sensoji");
+    vi.advanceTimersByTime(10);
+    const r1 = await first;
+    const r2 = await client.search("  SENSOJI  ");
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(r2).toEqual(r1);
+  });
+
+  it("evicts least-recently-used entries when MemoryGeoCache exceeds maxEntries", () => {
+    const cache = new MemoryGeoCache(2);
+    const item = (id: string): GeoResult[] => [{ id, name: id, lat: 0, lng: 0 }];
+    cache.set("a", item("a"));
+    cache.set("b", item("b"));
+    // Refresh "a" so "b" is now least recently used.
+    expect(cache.get("a")).toEqual(item("a"));
+    cache.set("c", item("c"));
+    expect(cache.get("b")).toBeUndefined();
+    expect(cache.get("a")).toEqual(item("a"));
+    expect(cache.get("c")).toEqual(item("c"));
+  });
+
+  it("passes an AbortSignal timeout to fetchFn", async () => {
+    const fetchFn = vi.fn().mockImplementation(() => jsonResponse(photonPayload));
+    const client = new PhotonClient({ fetchFn, debounceMs: 0, timeoutMs: 2_500 });
+    const p = client.search("tokyo");
+    vi.advanceTimersByTime(10);
+    await p;
+    expect(fetchFn.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+  });
 });

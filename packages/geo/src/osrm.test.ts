@@ -185,6 +185,40 @@ describe("OsrmClient.fetchTable", () => {
     expect(err).toBeInstanceOf(OsrmError);
     expect((err as OsrmError).kind).toBe("network");
   });
+
+  it("deduplicates concurrent in-flight /table requests sharing fetchFn and isolates distinct fetchFns", async () => {
+    let resolveFetch!: (res: Response) => void;
+    const fetchShared = vi.fn().mockImplementation(
+      () => new Promise<Response>((resolve) => (resolveFetch = resolve)),
+    );
+    const fetchOther = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse({ durations: [[0, 60], [60, 0]] })));
+
+    const coords = [
+      { lat: 35.68, lng: 139.76 },
+      { lat: 35.71, lng: 139.79 },
+    ];
+    const clientA = new OsrmClient({ fetchFn: fetchShared });
+    const clientB = new OsrmClient({ fetchFn: fetchShared });
+    const clientOther = new OsrmClient({ fetchFn: fetchOther });
+
+    const pA = clientA.fetchTable(coords);
+    const pB = clientB.fetchTable(coords);
+    const otherMatrix = await clientOther.fetchTable(coords);
+
+    expect(fetchShared).toHaveBeenCalledTimes(1);
+    expect(fetchOther).toHaveBeenCalledTimes(1);
+    expect(otherMatrix).toEqual([[0, 1], [1, 0]]);
+
+    resolveFetch(jsonResponse({ durations: secondsMatrix }));
+    const [mA, mB] = await Promise.all([pA, pB]);
+    expect(mA).toEqual([[0, 10], [15, 0]]);
+    expect(mB).toEqual(mA);
+
+    // After settlement, a subsequent call issues a new fetch.
+    fetchShared.mockImplementationOnce(() => Promise.resolve(jsonResponse({ durations: secondsMatrix })));
+    await clientA.fetchTable(coords);
+    expect(fetchShared).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("OsrmClient.fetchRoute", () => {
