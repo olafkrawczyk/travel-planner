@@ -12,7 +12,7 @@ import { MapView } from "../MapView";
 import { PlaceEditor } from "../PlaceEditor";
 import { SearchBox } from "../SearchBox";
 import { StaysPanel } from "../StaysPanel";
-import { DaySettings } from "../Timeline";
+import { DaySettings } from "../DaySettings";
 import { SyncBadge } from "../SyncBadge";
 import { formatDuration } from "../../format";
 import { downloadJson } from "../../share";

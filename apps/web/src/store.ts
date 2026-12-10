@@ -13,7 +13,7 @@ import {
   tryParseHHMM,
 } from "@app/domain";
 import { LocalRepository, DexieMatrixCache, matrixCacheKey, type MatrixCache } from "@app/storage";
-import { MemoryGeoCache, PhotonClient, OsrmClient, OverpassClient, expandOpeningHours } from "@app/geo";
+import { MemoryGeoCache, PhotonClient, OsrmClient, OverpassClient } from "@app/geo";
 import { apiMatrixCoords, type Edit, type SuggestedBase } from "@app/solver";
 import { applyAutoCluster } from "./clustering";
 import { solverClient } from "./worker/solverClient";
@@ -1327,6 +1327,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
           if (!expr) return; // no tag / missing element → leave as always open
           const current = get().currentTrip;
           if (!current || current.id !== tripId) return; // trip switched meanwhile
+          const { expandOpeningHours } = await import("@app/geo/opening-hours");
           const windows = expandOpeningHours(expr, dates);
           if (!windows || Object.keys(windows).length === 0) return;
           get().mutateTrip((draft) => {

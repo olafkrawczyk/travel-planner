@@ -14,6 +14,9 @@ export default defineConfig({
       // Map tiles are network-first and never pre-cached.
       workbox: {
         globPatterns: ["**/*.{js,css,html,svg,png,woff2}"],
+        // Keep core app shell, maplibre, and solver.worker offline-capable,
+        // but skip precaching on-demand sample trip chunks.
+        globIgnores: ["**/sample-*.js"],
         navigateFallback: "index.html",
         // Never answer live-share API navigations with the app shell.
         navigateFallbackDenylist: [/^\/api\//],
@@ -25,6 +28,25 @@ export default defineConfig({
             options: {
               cacheName: "map-tiles",
               expiration: { maxEntries: 512, maxAgeSeconds: 60 * 60 * 24 * 14 },
+            },
+          },
+          {
+            // Google Fonts stylesheet: serve cached immediately, refresh in background.
+            urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
+            handler: "StaleWhileRevalidate",
+            options: {
+              cacheName: "google-fonts-stylesheets",
+              expiration: { maxEntries: 8, maxAgeSeconds: 60 * 60 * 24 * 30 },
+            },
+          },
+          {
+            // Google Fonts font files (immutable hashed URLs): cache-first for 1 year.
+            urlPattern: /^https:\/\/fonts\.gstatic\.com\/.*/i,
+            handler: "CacheFirst",
+            options: {
+              cacheName: "google-fonts-webfonts",
+              cacheableResponse: { statuses: [0, 200] },
+              expiration: { maxEntries: 32, maxAgeSeconds: 60 * 60 * 24 * 365 },
             },
           },
         ],
@@ -49,12 +71,13 @@ export default defineConfig({
     }),
   ],
   resolve: {
-    alias: {
-      "@app/domain": r("../../packages/domain/src/index.ts"),
-      "@app/geo": r("../../packages/geo/src/index.ts"),
-      "@app/solver": r("../../packages/solver/src/index.ts"),
-      "@app/storage": r("../../packages/storage/src/index.ts"),
-    },
+    alias: [
+      { find: "@app/domain", replacement: r("../../packages/domain/src/index.ts") },
+      { find: "@app/geo/opening-hours", replacement: r("../../packages/geo/src/openingHours.ts") },
+      { find: "@app/geo", replacement: r("../../packages/geo/src/index.ts") },
+      { find: "@app/solver", replacement: r("../../packages/solver/src/index.ts") },
+      { find: "@app/storage", replacement: r("../../packages/storage/src/index.ts") },
+    ],
   },
   worker: { format: "es" },
   // Live-share API (apps/server) in dev: `pnpm dev:server` alongside `pnpm dev`.
@@ -63,18 +86,13 @@ export default defineConfig({
     target: "es2022",
     rollupOptions: {
       output: {
-        // Vendor splitting: two dependencies — maplibre-gl and the
-        // `opening_hours` parser (pulled in transitively via @app/geo) —
-        // account for nearly all of the pre-split ~1.9 MB main chunk
-        // (~800 kB and ~630 kB respectively). Both are still static imports
-        // in files this agent does not own (MapView.tsx and
-        // packages/geo/src/openingHours.ts), so splitting cannot defer
-        // *when* they load, only how they're packaged. Isolating them —
-        // plus the remaining node_modules deps in one smaller "vendor"
-        // chunk — shrinks the actual app-code entry chunk from ~1.9 MB to
-        // ~130 kB, and means a plain app-code release no longer busts the
-        // browser's/PWA's cache of these large, rarely-changing chunks.
+        // Split large lazy dependencies (`maplibre-gl`, `opening_hours`),
+        // on-demand sample datasets (`sample-*`), and shared third-party
+        // `vendor` code so routine app releases preserve browser/SW caches
+        // and the initial boot payload stays small.
         manualChunks(id) {
+          const sampleMatch = id.match(/\/src\/samples\/([^/]+)\.ts$/);
+          if (sampleMatch) return `sample-${sampleMatch[1]}`;
           if (!id.includes("node_modules")) return undefined;
           if (id.includes("maplibre-gl")) return "maplibre";
           if (id.includes("/node_modules/opening_hours/")) return "opening-hours";

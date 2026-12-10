@@ -277,15 +277,81 @@ describe("worker crash handling (onerror / onmessageerror) — item 5", () => {
   });
 });
 
-describe("worker construction failure at module load — item 5", () => {
-  // `new Worker(...)` runs at MODULE SCOPE. Letting it throw would take down
-  // app boot before React ever renders, with no fallback — this proves the
-  // module itself still loads fine, and that solve()/resolve() reject
-  // clearly (rather than throwing synchronously or hanging) when there is no
-  // worker to talk to.
-  it("does not throw at import time, and solve()/resolve() reject with a clear error instead of hanging", async () => {
+describe("lazy worker instantiation", () => {
+  it("does not construct Worker on module import, syncWorkerLogging(), or cancelShadowSolves() — only on first solve/resolve", async () => {
+    const { port1, port2 } = new MessageChannel();
+    port1.start();
+    port2.start();
+    let constructions = 0;
+    const setLoggingCalls: boolean[] = [];
+
+    class CountingWorker {
+      constructor() {
+        constructions++;
+        return port1 as unknown as CountingWorker;
+      }
+    }
+    Comlink.expose(
+      {
+        setLogging(enabled: boolean) {
+          setLoggingCalls.push(enabled);
+        },
+        solve(_trip: unknown, _req: unknown, _p?: unknown, onDone?: (it: Itinerary) => void) {
+          onDone?.(sampleItinerary);
+          return sampleItinerary;
+        },
+        resolve() {
+          return sampleItinerary;
+        },
+        evaluateBaseSuggestions() {
+          return [];
+        },
+        cancelShadowSolves() {},
+      },
+      port2,
+    );
+
+    vi.stubGlobal("Worker", CountingWorker);
+    vi.resetModules();
+    try {
+      const freshModule = await import("./solverClient");
+      expect(constructions).toBe(0);
+
+      freshModule.syncWorkerLogging();
+      freshModule.solverClient.cancelShadowSolves();
+      expect(constructions).toBe(0);
+
+      const first = await freshModule.solverClient.solve({} as never, {});
+      expect(first).toEqual(sampleItinerary);
+      expect(constructions).toBe(1);
+      await vi.waitFor(() => expect(setLoggingCalls).toHaveLength(1));
+
+      // Subsequent calls reuse the same worker instance.
+      await freshModule.solverClient.solve({} as never, {});
+      expect(constructions).toBe(1);
+    } finally {
+      port1.close();
+      port2.close();
+      vi.stubGlobal("Worker", class {
+        constructor() {
+          return mainSidePort as unknown as object;
+        }
+      });
+      vi.resetModules();
+    }
+  });
+});
+
+describe("worker construction failure — item 5", () => {
+  // Letting `new Worker(...)` throw would break callers with no fallback —
+  // this proves importing succeeds without constructing a worker, the first
+  // solve() catches and caches the init failure, and subsequent solve()/
+  // resolve() calls reject with the cached error without retrying `new Worker`.
+  it("does not throw at import time, caches construction failure, and solve()/resolve() reject cleanly", async () => {
+    let attempts = 0;
     class ThrowingWorker {
       constructor() {
+        attempts++;
         throw new Error("failed to fetch worker chunk");
       }
     }
@@ -293,12 +359,14 @@ describe("worker construction failure at module load — item 5", () => {
     vi.resetModules();
     try {
       const freshModule = await import("./solverClient");
+      expect(attempts).toBe(0);
       await expect(freshModule.solverClient.solve({} as never, {})).rejects.toThrow(
         /failed to fetch worker chunk/,
       );
       await expect(
         freshModule.solverClient.resolve({} as never, sampleItinerary, { type: "full" } as never, {}),
       ).rejects.toThrow(/failed to fetch worker chunk/);
+      expect(attempts).toBe(1);
     } finally {
       // Restore the working fake worker in case anything else in this file
       // (or a future test appended after this one) re-imports the module.

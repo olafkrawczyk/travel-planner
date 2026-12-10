@@ -14,7 +14,7 @@ import { useStore } from "../store";
  */
 export function LiveRegion() {
   const solving = useStore((s) => s.solving);
-  const itinerary = useStore((s) => s.itinerary);
+  const hasItinerary = useStore((s) => s.itinerary !== null);
   const saveState = useStore((s) => s.saveState);
   const toasts = useStore((s) => s.toasts);
   const syncStatus = useStore((s) => s.syncStatus);
@@ -30,11 +30,11 @@ export function LiveRegion() {
   useEffect(() => {
     if (solving && !wasSolving.current) {
       setPolite("Solving itinerary…");
-    } else if (!solving && wasSolving.current && itinerary) {
+    } else if (!solving && wasSolving.current && hasItinerary) {
       setPolite("Itinerary updated");
     }
     wasSolving.current = solving;
-  }, [solving, itinerary]);
+  }, [solving, hasItinerary]);
 
   // Save status — "error" is skipped here: `persist()` already raises a
   // toast for it (see store.ts), which lands in the assertive region below;

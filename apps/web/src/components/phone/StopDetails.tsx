@@ -4,7 +4,7 @@ import { useStore } from "../../store";
 import { navigateUrl } from "../../phone/peek";
 import { isVisited } from "../../visited";
 import { baseUsage, removePlaceFromTrip } from "../../places";
-import { togglePinnedOrder } from "../Timeline";
+import { togglePinnedOrder } from "../DaySettings";
 import { unscheduledCopy } from "../UnscheduledTray";
 import { ActionSheet } from "./ActionSheet";
 

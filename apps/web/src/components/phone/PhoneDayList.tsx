@@ -2,7 +2,7 @@ import { useState, type CSSProperties } from "react";
 import { useStore, dayColor } from "../../store";
 import { computePeek, localTodayIso } from "../../phone/peek";
 import { isVisited } from "../../visited";
-import { gmapsLink } from "../Timeline";
+import { gmapsLink } from "../DaySettings";
 import { unscheduledCopy } from "../UnscheduledTray";
 import { ActionSheet } from "./ActionSheet";
 import { StopDetails } from "./StopDetails";
