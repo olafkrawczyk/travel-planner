@@ -264,8 +264,11 @@ function splitTourAcrossDays(problem: Problem, tour: string[]): string[][] {
   if (n === 0) return problem.dayList.map(() => []);
   if (n === 1) return split(problem, tour).segments;
 
-  const edgeCost = (i: number): number => problem.matrix.minutes(tour[i]!, tour[(i + 1) % n]!);
-  const byEdgeCostDesc = Array.from({ length: n }, (_, i) => i).sort((a, b) => edgeCost(b) - edgeCost(a));
+  const edgeCosts = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    edgeCosts[i] = problem.matrix.minutes(tour[i]!, tour[(i + 1) % n]!);
+  }
+  const byEdgeCostDesc = Array.from({ length: n }, (_, i) => i).sort((a, b) => edgeCosts[b]! - edgeCosts[a]!);
   const cutStarts: number[] = [];
   const maxCandidates = Math.min(ROTATION_CANDIDATES, n);
   for (const i of byEdgeCostDesc) {

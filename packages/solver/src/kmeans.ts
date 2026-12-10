@@ -38,27 +38,29 @@ export function kMeans(places: Place[], kIn: number, opts: KMeansOptions = {}): 
   if (!(k > 0)) return [];
   if (k >= places.length) return places.map((_, i) => i);
 
-  // K-means++ initialization (deterministic farthest-point variant).
+  // K-means++ initialization (deterministic farthest-point variant):
+  // maintain min distance to any centroid so far and update only against the
+  // newly added centroid — O(k·N) instead of O(k²·N).
+  const n = places.length;
   const centroids: { lat: number; lng: number }[] = [];
   const first = places[0]!; // safe: k >= 1 and k < places.length, so places is non-empty
   centroids.push({ lat: first.lat, lng: first.lng });
 
-  for (let c = 1; c < k; c++) {
-    const distSq = places.map((p) => {
-      let minDist = Number.POSITIVE_INFINITY;
-      for (const cent of centroids) {
-        const d = haversineKm(p.lat, p.lng, cent.lat, cent.lng);
-        if (d < minDist) minDist = d;
-      }
-      return minDist * minDist;
-    });
+  const minDist = new Float64Array(n);
+  minDist.fill(Number.POSITIVE_INFINITY);
 
+  for (let c = 1; c < k; c++) {
+    const latest = centroids[c - 1]!;
     let maxDistSq = -1;
     let bestIdx = 0;
-    for (let i = 0; i < distSq.length; i++) {
-      const d = distSq[i]!;
-      if (d > maxDistSq) {
-        maxDistSq = d;
+    for (let i = 0; i < n; i++) {
+      const p = places[i]!;
+      const d = haversineKm(p.lat, p.lng, latest.lat, latest.lng);
+      if (d < minDist[i]!) minDist[i] = d;
+      const md = minDist[i]!;
+      const dSq = md * md;
+      if (dSq > maxDistSq) {
+        maxDistSq = dSq;
         bestIdx = i;
       }
     }
@@ -162,16 +164,23 @@ function assignCapacityConstrained(
   capacity: number,
   assignments: number[],
 ): void {
+  const n = places.length;
   const k = centroids.length;
   const pairs: { pIdx: number; cIdx: number; dist: number }[] = [];
-  for (let i = 0; i < places.length; i++) {
+  const nearestC = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = places[i]!;
+    let bestC = 0;
+    let bestD = Number.POSITIVE_INFINITY;
     for (let c = 0; c < k; c++) {
-      pairs.push({
-        pIdx: i,
-        cIdx: c,
-        dist: haversineKm(places[i]!.lat, places[i]!.lng, centroids[c]!.lat, centroids[c]!.lng),
-      });
+      const d = haversineKm(p.lat, p.lng, centroids[c]!.lat, centroids[c]!.lng);
+      pairs.push({ pIdx: i, cIdx: c, dist: d });
+      if (d < bestD) {
+        bestD = d;
+        bestC = c;
+      }
     }
+    nearestC[i] = bestC;
   }
   pairs.sort((a, b) => a.dist - b.dist);
 
@@ -183,17 +192,7 @@ function assignCapacityConstrained(
       counts[pair.cIdx]++;
     }
   }
-  for (let i = 0; i < assignments.length; i++) {
-    if (assignments[i] !== -1) continue;
-    let bestC = 0;
-    let bestD = Number.POSITIVE_INFINITY;
-    for (let c = 0; c < k; c++) {
-      const d = haversineKm(places[i]!.lat, places[i]!.lng, centroids[c]!.lat, centroids[c]!.lng);
-      if (d < bestD) {
-        bestD = d;
-        bestC = c;
-      }
-    }
-    assignments[i] = bestC;
+  for (let i = 0; i < n; i++) {
+    if (assignments[i] === -1) assignments[i] = nearestC[i]!;
   }
 }

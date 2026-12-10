@@ -867,6 +867,28 @@ describe("orderBasesByRoute (TSP route ordering)", () => {
     expect(orderBasesByRoute([], "A", settings)).toEqual([]);
     expect(orderBasesByRoute([a], "A", settings)).toEqual([a]);
   });
+
+  it("2-opt matrix delta reaches a true 2-opt local optimum matching naive pathCost checks on 6 bases", () => {
+    const bases = [
+      baseAt("A", 0, 0),
+      baseAt("B", 20, 0),
+      baseAt("C", 40, 20),
+      baseAt("D", 10, 25),
+      baseAt("E", 35, 5),
+      baseAt("F", 50, 30),
+    ];
+    const ordered = orderBasesByRoute([bases[5]!, bases[2]!, bases[0]!, bases[4]!, bases[1]!, bases[3]!], "A", settings);
+    expect(ordered[0]!.id).toBe("A");
+    expect(ordered).toHaveLength(6);
+    const cost = pathCost(ordered);
+    // Every 2-opt move must be non-improving under full pathCost recomputation.
+    for (let i = 1; i < ordered.length - 1; i++) {
+      for (let j = i + 1; j < ordered.length; j++) {
+        const rev = [...ordered.slice(0, i), ...ordered.slice(i, j + 1).reverse(), ...ordered.slice(j + 1)];
+        expect(pathCost(rev)).toBeGreaterThanOrEqual(cost - 1e-9);
+      }
+    }
+  });
 });
 
 describe("regression: segment anchor uses the hotel slept in (baseEndId), not the one just left", () => {

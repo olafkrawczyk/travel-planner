@@ -54,9 +54,20 @@ function fitsIgnoringWindow(
   respectRegions: boolean,
 ): boolean {
   if (respectRegions && !regionCompatible(problem, state, dayIdx, place.id)) return false;
-  const base = order.filter((id) => id !== place.id);
-  for (let pos = 0; pos <= base.length; pos++) {
-    const trial = [...base.slice(0, pos), place.id, ...base.slice(pos)];
+  const base: string[] = [];
+  for (let i = 0; i < order.length; i++) {
+    const id = order[i]!;
+    if (id !== place.id) base.push(id);
+  }
+  const len = base.length;
+  const trial = new Array<string>(len + 1);
+  trial[0] = place.id;
+  for (let i = 0; i < len; i++) trial[i + 1] = base[i]!;
+  for (let pos = 0; pos <= len; pos++) {
+    if (pos > 0) {
+      trial[pos - 1] = base[pos - 1]!;
+      trial[pos] = place.id;
+    }
     if (computeTimes(problem, day, trial, false, true).feasible) return true;
   }
   return false;
@@ -108,6 +119,16 @@ export function classifyUnscheduled(problem: Problem, state: State, placeId: str
   return "no_time";
 }
 
+export interface ExplainCache {
+  /** Cached free minutes (`parseHHMM(day.end) - endMin`) per day index for `state`. */
+  dayFreeMin: Map<number, number>;
+}
+
+/** Create a per-state cache to share day free-time checks across `explainUnscheduled` calls. */
+export function createExplainCache(): ExplainCache {
+  return { dayFreeMin: new Map() };
+}
+
 /**
  * Human-readable, quantified explanation of why `placeId` is unscheduled.
  * Uses cheap probes only (per-day time propagation + one matrix lookup per
@@ -118,6 +139,7 @@ export function explainUnscheduled(
   state: State,
   placeId: string,
   reason: UnscheduledReason,
+  cache?: ExplainCache,
 ): string {
   const p = problem.placesById.get(placeId);
   if (!p) return "This place is no longer part of the trip.";
@@ -125,7 +147,7 @@ export function explainUnscheduled(
     return "No route — check the place's coordinates or add a travel override.";
   }
   if (reason === "window_conflict") return explainWindowConflict(problem, p);
-  return explainNoTime(problem, state, p);
+  return explainNoTime(problem, state, p, cache);
 }
 
 /**
@@ -145,16 +167,20 @@ function anchorDayProblem(problem: Problem, p: Place): string | null {
 }
 
 /** no_time: quantify the shortfall — needed minutes vs the best day's free slack. */
-function explainNoTime(problem: Problem, state: State, p: Place): string {
+function explainNoTime(problem: Problem, state: State, p: Place, cache?: ExplainCache): string {
   const anchored = anchorDayProblem(problem, p);
   if (anchored) return anchored;
   let bestFree = Number.NEGATIVE_INFINITY;
   let bestTravel = 0;
   for (const d of allowedDays(problem, p)) {
-    const day = problem.dayList[d]!;
-    const times = computeTimes(problem, day, state.days[d] ?? []);
-    const endMin = times.feasible ? times.endMin : parseHHMM(day.start);
-    const free = parseHHMM(day.end) - endMin;
+    let free = cache?.dayFreeMin.get(d);
+    if (free === undefined) {
+      const day = problem.dayList[d]!;
+      const times = computeTimes(problem, day, state.days[d] ?? []);
+      const endMin = times.feasible ? times.endMin : parseHHMM(day.start);
+      free = parseHHMM(day.end) - endMin;
+      cache?.dayFreeMin.set(d, free);
+    }
     if (free > bestFree) {
       bestFree = free;
       bestTravel =

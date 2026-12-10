@@ -8,7 +8,7 @@ import {
   parseHHMM,
 } from "@app/domain";
 import { alns, evaluate, insertPlace, pinIndex, type State } from "./alns";
-import { classifyUnscheduled, explainUnscheduled } from "./explain";
+import { classifyUnscheduled, createExplainCache, explainUnscheduled } from "./explain";
 import { clusterFirstSequence } from "./cluster";
 import { giantTour } from "./giantTour";
 import { buildProblem, type Problem } from "./matrix";
@@ -85,8 +85,11 @@ function bestRotationSplit(problem: Problem, tour: string[]): string[][] {
   const n = tour.length;
   if (n <= 1) return [tour];
 
-  const edgeCost = (i: number): number => problem.matrix.minutes(tour[i]!, tour[(i + 1) % n]!);
-  const byEdgeCostDesc = Array.from({ length: n }, (_, i) => i).sort((a, b) => edgeCost(b) - edgeCost(a));
+  const edgeCosts = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    edgeCosts[i] = problem.matrix.minutes(tour[i]!, tour[(i + 1) % n]!);
+  }
+  const byEdgeCostDesc = Array.from({ length: n }, (_, i) => i).sort((a, b) => edgeCosts[b]! - edgeCosts[a]!);
   const cutStarts: number[] = [];
   for (const i of byEdgeCostDesc) {
     if (cutStarts.length >= Math.min(ROTATION_CANDIDATES, n)) break;
@@ -116,10 +119,10 @@ function bestRotationSplit(problem: Problem, tour: string[]): string[][] {
  * day, else the day whose `pinnedOrder` lists it. `-1` when the named day no
  * longer exists; `undefined` when the place is free to go anywhere.
  */
-function anchorDayIdx(problem: Problem, id: string): number | undefined {
+function anchorDayIdx(problem: Problem, id: string, dayIdxById: Map<string, number>): number | undefined {
   const p = problem.placesById.get(id);
   const named = p?.appointment?.dayId ?? p?.forceDayId;
-  if (named) return problem.dayList.findIndex((d) => d.id === named);
+  if (named) return dayIdxById.get(named) ?? -1;
   return pinIndex(problem).get(id)?.day;
 }
 
@@ -140,40 +143,57 @@ export function solve(opts: SolveOptions): Itinerary {
   }
 
   const state: State = { days: [], pool: [] };
+  const poolSet = new Set<string>();
+  const dayIdxById = new Map<string, number>(problem.dayList.map((d, i) => [d.id, i]));
   // Places anchored to a specific day — appointment, Place.forceDayId, or a
   // day.pinnedOrder entry — are constructed on that day regardless of where
   // the tour split put them. A locked day keeps only its existing content;
   // a fresh solve has none, so it takes nothing but the places anchored to it.
   const candidates: string[][] = problem.dayList.map(() => []);
+  const candidateSets: Set<string>[] = problem.dayList.map(() => new Set<string>());
   for (let d = 0; d < problem.dayList.length; d++) {
     for (const id of segments[d] ?? []) {
-      const anchor = anchorDayIdx(problem, id);
+      const anchor = anchorDayIdx(problem, id, dayIdxById);
       if (anchor === undefined) {
-        if (problem.dayList[d]!.locked) state.pool.push(id);
-        else candidates[d]!.push(id);
+        if (problem.dayList[d]!.locked) {
+          state.pool.push(id);
+          poolSet.add(id);
+        } else {
+          candidates[d]!.push(id);
+          candidateSets[d]!.add(id);
+        }
       } else if (anchor >= 0) {
         candidates[anchor]!.push(id);
+        candidateSets[anchor]!.add(id);
       } else {
         state.pool.push(id); // anchored to a day that no longer exists
+        poolSet.add(id);
       }
     }
   }
   for (const p of problem.places) {
-    const anchor = anchorDayIdx(problem, p.id);
-    if (anchor !== undefined && anchor >= 0 && !candidates[anchor]!.includes(p.id) && !state.pool.includes(p.id)) {
+    const anchor = anchorDayIdx(problem, p.id, dayIdxById);
+    if (anchor !== undefined && anchor >= 0 && !candidateSets[anchor]!.has(p.id) && !poolSet.has(p.id)) {
       // Not in any segment (e.g. dropped by the clusterFirst sequencer).
       candidates[anchor]!.push(p.id);
+      candidateSets[anchor]!.add(p.id);
     }
   }
   for (let d = 0; d < problem.dayList.length; d++) {
     const res = sequenceDay(problem, problem.dayList[d]!, candidates[d]!);
     state.days.push(res.order);
-    for (const drop of res.dropped) state.pool.push(drop.placeId);
+    for (const drop of res.dropped) {
+      state.pool.push(drop.placeId);
+      poolSet.add(drop.placeId);
+    }
   }
   // Anything not scheduled in `state` goes to the pool.
   const scheduled = new Set(state.days.flat());
   for (const p of problem.places) {
-    if (!scheduled.has(p.id) && !state.pool.includes(p.id)) state.pool.push(p.id);
+    if (!scheduled.has(p.id) && !poolSet.has(p.id)) {
+      state.pool.push(p.id);
+      poolSet.add(p.id);
+    }
   }
 
   if (opts.onProgress) opts.onProgress(finalize(problem, state, undefined));
@@ -301,13 +321,18 @@ export function resolve(opts: ResolveOptions): Itinerary {
     for (const id of order) dayIdxOfPlace.set(id, i);
   }
   const scheduledSet = new Set(dayIdxOfPlace.keys());
+  const poolSet = new Set<string>();
   for (const u of previous.unscheduled) {
-    if (problem.placesById.has(u.placeId) && !scheduledSet.has(u.placeId) && !state.pool.includes(u.placeId)) {
+    if (problem.placesById.has(u.placeId) && !scheduledSet.has(u.placeId) && !poolSet.has(u.placeId)) {
       state.pool.push(u.placeId);
+      poolSet.add(u.placeId);
     }
   }
   for (const p of problem.places) {
-    if (!scheduledSet.has(p.id) && !state.pool.includes(p.id)) state.pool.push(p.id);
+    if (!scheduledSet.has(p.id) && !poolSet.has(p.id)) {
+      state.pool.push(p.id);
+      poolSet.add(p.id);
+    }
   }
 
   // Matrix row/column refresh for the touched place (incremental update path).
@@ -318,15 +343,16 @@ export function resolve(opts: ResolveOptions): Itinerary {
   // Determine affected days per edit type.
   const activeDays = new Set<number>();
   const unlocked = (i: number) => !trip.days[i]!.locked;
+  const dayIdxById = new Map<string, number>(trip.days.map((d, i) => [d.id, i]));
 
   if (edit.type === "full") {
     trip.days.forEach((_, i) => {
       if (unlocked(i)) activeDays.add(i);
     });
   } else if (edit.type === "dragToDay") {
-    const targetIdx = trip.days.findIndex((d) => d.id === edit.dayId);
+    const targetIdx = dayIdxById.get(edit.dayId) ?? -1;
     const sourceIdx = dayIdxOfPlace.get(edit.placeId);
-    const inPool = sourceIdx === undefined && state.pool.includes(edit.placeId);
+    const inPool = sourceIdx === undefined && poolSet.has(edit.placeId);
     const sourceOk = sourceIdx === undefined ? inPool : unlocked(sourceIdx);
     if (targetIdx >= 0 && unlocked(targetIdx) && sourceOk) {
       if (sourceIdx !== undefined) {
@@ -334,12 +360,13 @@ export function resolve(opts: ResolveOptions): Itinerary {
         activeDays.add(sourceIdx);
       } else {
         state.pool = state.pool.filter((id) => id !== edit.placeId);
+        poolSet.delete(edit.placeId);
         // The caller may have already recorded the drag on the place
         // (forceDayId = target), which filtered it off its previous day during
         // reconstruction above. That day still lost a stop, so re-optimize it
         // too (fill the freed time) — unless it's locked.
         const prevDayId = previous.days.find((d) => d.stops.some((s) => s.placeId === edit.placeId))?.dayId;
-        const prevIdx = prevDayId === undefined ? -1 : trip.days.findIndex((d) => d.id === prevDayId);
+        const prevIdx = prevDayId === undefined ? -1 : (dayIdxById.get(prevDayId) ?? -1);
         if (prevIdx >= 0 && prevIdx !== targetIdx && unlocked(prevIdx)) activeDays.add(prevIdx);
       }
       state.days[targetIdx] = [...(state.days[targetIdx] ?? []), edit.placeId];
@@ -351,7 +378,7 @@ export function resolve(opts: ResolveOptions): Itinerary {
     // target day, relaxing that day's soft time budget (appointments and
     // opening windows still block). If nothing hard-feasible exists, the
     // place stays unscheduled.
-    const targetIdx = trip.days.findIndex((d) => d.id === edit.dayId);
+    const targetIdx = dayIdxById.get(edit.dayId) ?? -1;
     const p = problem.placesById.get(edit.placeId);
     const sourceIdx = dayIdxOfPlace.get(edit.placeId);
     const sourceOk = sourceIdx === undefined || unlocked(sourceIdx);
@@ -364,8 +391,10 @@ export function resolve(opts: ResolveOptions): Itinerary {
       }
       state.days[targetIdx] = (state.days[targetIdx] ?? []).filter((id) => id !== edit.placeId);
       state.pool = state.pool.filter((id) => id !== edit.placeId);
+      poolSet.delete(edit.placeId);
       if (!insertPlace(problem, state, targetIdx, edit.placeId, true)) {
         state.pool.push(edit.placeId);
+        poolSet.add(edit.placeId);
       }
       activeDays.add(targetIdx);
     }
@@ -383,7 +412,10 @@ export function resolve(opts: ResolveOptions): Itinerary {
     state.days[d] = res.order;
     for (const drop of res.dropped) {
       droppedByResequence.add(drop.placeId);
-      if (!state.pool.includes(drop.placeId)) state.pool.push(drop.placeId);
+      if (!poolSet.has(drop.placeId)) {
+        state.pool.push(drop.placeId);
+        poolSet.add(drop.placeId);
+      }
     }
   }
   // Remove now-scheduled places from the pool.
@@ -419,23 +451,31 @@ export function finalize(problem: Problem, rawState: State, previous: Itinerary 
   const unscheduled: { placeId: string; reason: UnscheduledReason; explanation: string }[] = [];
   let totalTravel = 0;
   let totalWait = 0;
+  const explainCache = createExplainCache();
 
   const days: DayPlan[] = problem.dayList.map((day, d) => {
     const prev = prevByDay.get(day.id);
-    if (day.locked && prev && sameOrder(prev.stops.map((st) => st.placeId), state.days[d] ?? [])) {
+    const order = state.days[d] ?? [];
+    if (day.locked && prev && sameOrder(prev.stops.map((st) => st.placeId), order)) {
       totalTravel += prev.legs.reduce((acc, l) => acc + l.minutes, 0);
       totalWait += prev.stops.reduce((acc, s) => acc + s.waitMin, 0);
       return prev;
     }
-    const order = state.days[d] ?? [];
     const times = computeTimes(problem, day as DayWindow, order);
+    const dayEndMin = parseHHMM(day.end);
+    const endForFree = times.feasible ? times.endMin : parseHHMM(day.start);
+    explainCache.dayFreeMin.set(d, dayEndMin - endForFree);
     totalTravel += times.travelMin;
     totalWait += times.waitMin;
     if (order.length > 0 && times.stops.length === 0) {
       // Infeasible order (e.g. stale wrong-day appointment): report as unscheduled.
       for (const id of order) {
         const reason = classifyUnscheduled(problem, state, id);
-        unscheduled.push({ placeId: id, reason, explanation: explainUnscheduled(problem, state, id, reason) });
+        unscheduled.push({
+          placeId: id,
+          reason,
+          explanation: explainUnscheduled(problem, state, id, reason, explainCache),
+        });
       }
     }
     return {
@@ -444,14 +484,18 @@ export function finalize(problem: Problem, rawState: State, previous: Itinerary 
       legs: times.legs,
       // Negative slack marks a day forced past its soft end time (the UI
       // flags it); feasible days always have slack ≥ 0.
-      slackMin: Number.isFinite(times.endMin) ? Math.round(parseHHMM(day.end) - times.endMin) : 0,
+      slackMin: Number.isFinite(times.endMin) ? Math.round(dayEndMin - times.endMin) : 0,
     };
   });
 
   for (const id of state.pool) {
     if (!problem.placesById.has(id)) continue;
     const reason = classifyUnscheduled(problem, state, id);
-    unscheduled.push({ placeId: id, reason, explanation: explainUnscheduled(problem, state, id, reason) });
+    unscheduled.push({
+      placeId: id,
+      reason,
+      explanation: explainUnscheduled(problem, state, id, reason, explainCache),
+    });
   }
 
   const evalResult = evaluate(problem, state);
