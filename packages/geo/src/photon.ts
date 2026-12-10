@@ -16,6 +16,40 @@ export interface GeoResult {
   osmId?: string;
 }
 
+export interface PhotonSearchBias {
+  lat: number;
+  lng: number;
+  /** Web-map zoom level (clamped to [6, 15] for balanced city/neighborhood biasing). */
+  zoom?: number;
+  /** Optional Photon location_bias_scale (0..1; lower = stronger proximity weight). */
+  locationBiasScale?: number;
+}
+
+/**
+ * Normalize and quantize a location-bias hint for Photon queries.
+ * Coordinates snap to 2 decimal places (~1.1 km grid) so small pans share cache entries.
+ */
+export function quantizeSearchBias(bias?: PhotonSearchBias): PhotonSearchBias | undefined {
+  if (!bias || !Number.isFinite(bias.lat) || !Number.isFinite(bias.lng)) {
+    return undefined;
+  }
+  const rawLat = +bias.lat.toFixed(2);
+  const rawLng = +bias.lng.toFixed(2);
+  const result: PhotonSearchBias = {
+    lat: rawLat === 0 ? 0 : rawLat,
+    lng: rawLng === 0 ? 0 : rawLng,
+  };
+  if (bias.zoom !== undefined && Number.isFinite(bias.zoom)) {
+    result.zoom = Math.max(6, Math.min(15, Math.round(bias.zoom)));
+  }
+  if (bias.locationBiasScale !== undefined && Number.isFinite(bias.locationBiasScale)) {
+    const clamped = Math.max(0, Math.min(1, bias.locationBiasScale));
+    const rounded = +clamped.toFixed(2);
+    result.locationBiasScale = rounded === 0 ? 0 : rounded;
+  }
+  return result;
+}
+
 export interface GeoCache {
   get(key: string): GeoResult[] | undefined | Promise<GeoResult[] | undefined>;
   set(key: string, value: GeoResult[]): void | Promise<void>;
@@ -110,7 +144,14 @@ export class PhotonClient {
   private appName: string;
   private contactEmail?: string;
   private timer: ReturnType<typeof setTimeout> | null = null;
-  private pending: { query: string; resolve: (r: GeoResult[]) => void; reject: (e: unknown) => void }[] = [];
+  private pending: {
+    cacheKey: string;
+    query: string;
+    limit: number;
+    bias?: PhotonSearchBias;
+    resolve: (r: GeoResult[]) => void;
+    reject: (e: unknown) => void;
+  }[] = [];
 
   constructor(opts: PhotonClientOptions = {}) {
     this.baseUrl = opts.baseUrl ?? DEFAULT_BASE;
@@ -124,16 +165,20 @@ export class PhotonClient {
   }
 
   /** Debounced search: resolves with cached results immediately when available. */
-  search(query: string, limit = 10): Promise<GeoResult[]> {
+  search(query: string, limit = 10, bias?: PhotonSearchBias): Promise<GeoResult[]> {
     const normalized = query.trim().toLowerCase();
-    const key = `${this.lang}:${limit}:${normalized}`;
+    const normBias = quantizeSearchBias(bias);
+    const biasSuffix = normBias
+      ? `@${normBias.lat.toFixed(2)},${normBias.lng.toFixed(2)}${normBias.zoom !== undefined ? `,z${normBias.zoom}` : ""}${normBias.locationBiasScale !== undefined ? `,s${normBias.locationBiasScale}` : ""}`
+      : "";
+    const key = `${this.lang}:${limit}:${normalized}${biasSuffix}`;
     const cached = this.cache.get(key);
     if (Array.isArray(cached)) return Promise.resolve(cached);
     if (cached) {
       // Async cache: honour its promise before enqueueing a network request.
-      return Promise.resolve(cached).then((awaited) => awaited ?? this.enqueue(key, normalized, limit));
+      return Promise.resolve(cached).then((awaited) => awaited ?? this.enqueue(key, normalized, limit, normBias));
     }
-    return this.enqueue(key, normalized, limit);
+    return this.enqueue(key, normalized, limit, normBias);
   }
 
   /**
@@ -144,27 +189,39 @@ export class PhotonClient {
    * doesn't guard against stale responses never surfaces a spurious error
    * (SearchBox already ignores stale results via its own sequence counter).
    */
-  private enqueue(key: string, _query: string, _limit: number): Promise<GeoResult[]> {
+  private enqueue(
+    cacheKey: string,
+    query: string,
+    limit: number,
+    bias?: PhotonSearchBias,
+  ): Promise<GeoResult[]> {
     return new Promise((resolve, reject) => {
-      this.pending.push({ query: key, resolve, reject });
+      this.pending.push({ cacheKey, query, limit, bias, resolve, reject });
       if (this.timer) clearTimeout(this.timer);
       this.timer = setTimeout(() => {
         const batch = this.pending.splice(0);
         this.timer = null;
         const latest = batch[batch.length - 1];
         if (!latest) return;
-        const f = this.fetchNow(latest.query);
+        const f = this.fetchNow(latest.cacheKey, latest.query, latest.limit, latest.bias);
         for (const p of batch) f.then(p.resolve, p.reject);
       }, this.debounceMs);
     });
   }
 
   /** Immediate (non-debounced) fetch. */
-  private async fetchNow(cacheKey: string): Promise<GeoResult[]> {
-    const parts = cacheKey.split(":");
-    const limit = Number(parts[1] ?? 10);
-    const query = parts.slice(2).join(":");
-    const url = `${this.baseUrl}/api?q=${encodeURIComponent(query)}&lang=${this.lang}&limit=${limit}`;
+  private async fetchNow(
+    cacheKey: string,
+    query: string,
+    limit: number,
+    bias?: PhotonSearchBias,
+  ): Promise<GeoResult[]> {
+    let url = `${this.baseUrl}/api?q=${encodeURIComponent(query)}&lang=${this.lang}&limit=${limit}`;
+    if (bias) {
+      url += `&lat=${bias.lat}&lon=${bias.lng}`;
+      if (bias.zoom !== undefined) url += `&zoom=${bias.zoom}`;
+      if (bias.locationBiasScale !== undefined) url += `&location_bias_scale=${bias.locationBiasScale}`;
+    }
     const headers: Record<string, string> = {};
     // Identifying headers where the environment allows setting them.
     if (this.contactEmail) headers["From"] = this.contactEmail;

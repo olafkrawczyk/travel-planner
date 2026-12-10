@@ -2,9 +2,11 @@ export { haversineKm } from "./haversine";
 export {
   PhotonClient,
   MemoryGeoCache,
+  quantizeSearchBias,
   type GeoResult,
   type GeoCache,
   type PhotonClientOptions,
+  type PhotonSearchBias,
 } from "./photon";
 export {
   OsrmClient,
