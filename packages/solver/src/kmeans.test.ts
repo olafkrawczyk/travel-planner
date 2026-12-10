@@ -87,4 +87,25 @@ describe("kMeans regressions", () => {
     expect(assignments.slice(0, 4).every((c) => c === aCluster)).toBe(true);
     expect(assignments.slice(4).every((c) => c !== aCluster)).toBe(true);
   });
+
+  it("incremental k-means++ seeding and capacity fallback are deterministic for larger k", () => {
+    const places = Array.from({ length: 25 }, (_, i) =>
+      place({
+        id: `p${i}`,
+        lat: 35.6 + (i % 5) * 4 * DEG_PER_KM,
+        lng: 139.6 + Math.floor(i / 5) * 4 * DEG_PER_KM,
+      }),
+    );
+    const a1 = kMeans(places, 5);
+    const a2 = kMeans(places, 5);
+    expect(a1).toEqual(a2);
+    expect(new Set(a1).size).toBe(5);
+
+    // Capacity tighter than N/k exercises the fallback nearest-centroid reuse path.
+    const tight1 = kMeans(places, 5, { capacity: 4 });
+    const tight2 = kMeans(places, 5, { capacity: 4 });
+    expect(tight1).toEqual(tight2);
+    expect(tight1).toHaveLength(25);
+    for (const c of tight1) expect(c).toBeGreaterThanOrEqual(0);
+  });
 });

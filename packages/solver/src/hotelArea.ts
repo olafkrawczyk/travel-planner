@@ -671,52 +671,68 @@ export function orderBasesByRoute(
   const remaining = bases.filter((b) => b.id !== start.id);
   if (remaining.length === 0) return [start];
 
-  // Nearest-neighbor initial tour.
-  const tour: Place[] = [start];
-  const pool = [...remaining];
+  // Precompute symmetric B × B travel-minute matrix once.
+  const nodes: Place[] = [start, ...remaining];
+  const bLen = nodes.length;
+  const dist = new Float64Array(bLen * bLen);
+  for (let u = 0; u < bLen; u++) {
+    for (let v = u + 1; v < bLen; v++) {
+      const m = heuristicEntry(nodes[u]!, nodes[v]!, settings).minutes;
+      dist[u * bLen + v] = m;
+      dist[v * bLen + u] = m;
+    }
+  }
+
+  // Nearest-neighbor initial tour (index 0 stays pinned).
+  const tour: number[] = [0];
+  const pool: number[] = [];
+  for (let i = 1; i < bLen; i++) pool.push(i);
   while (pool.length > 0) {
     const last = tour[tour.length - 1]!;
+    const rowOff = last * bLen;
     let bestIdx = 0;
     let bestMin = Number.POSITIVE_INFINITY;
-    pool.forEach((p, i) => {
-      const m = heuristicEntry(last, p, settings).minutes;
+    for (let i = 0; i < pool.length; i++) {
+      const m = dist[rowOff + pool[i]!]!;
       if (m < bestMin) {
         bestMin = m;
         bestIdx = i;
       }
-    });
+    }
     tour.push(pool.splice(bestIdx, 1)[0]!);
   }
 
-  // 2-opt improvement over the open path (position 0 stays pinned).
-  const pathCost = (t: Place[]): number => {
-    let cost = 0;
-    for (let i = 0; i < t.length - 1; i++) {
-      cost += heuristicEntry(t[i]!, t[i + 1]!, settings).minutes;
-    }
-    return cost;
-  };
+  // O(1)-delta 2-opt improvement over the open path (position 0 stays pinned).
   let improved = true;
   let guard = 0;
   while (improved && guard++ < 100) {
     improved = false;
-    for (let i = 1; i < tour.length - 1; i++) {
-      for (let j = i + 1; j < tour.length; j++) {
-        const before = pathCost(tour);
-        const candidate = [
-          ...tour.slice(0, i),
-          ...tour.slice(i, j + 1).reverse(),
-          ...tour.slice(j + 1),
-        ];
-        if (pathCost(candidate) < before - 1e-9) {
-          for (let k = 0; k < candidate.length; k++) tour[k] = candidate[k]!;
+    for (let i = 1; i < bLen - 1; i++) {
+      for (let j = i + 1; j < bLen; j++) {
+        const a = tour[i - 1]!;
+        const b = tour[i]!;
+        const c = tour[j]!;
+        const hasNext = j + 1 < bLen;
+        const d = hasNext ? tour[j + 1]! : 0;
+        const before = dist[a * bLen + b]! + (hasNext ? dist[c * bLen + d]! : 0);
+        const after = dist[a * bLen + c]! + (hasNext ? dist[b * bLen + d]! : 0);
+        if (after < before - 1e-9) {
+          let l = i;
+          let r = j;
+          while (l < r) {
+            const tmp = tour[l]!;
+            tour[l] = tour[r]!;
+            tour[r] = tmp;
+            l++;
+            r--;
+          }
           improved = true;
         }
       }
     }
   }
 
-  return tour;
+  return tour.map((idx) => nodes[idx]!);
 }
 
 /**
@@ -873,24 +889,32 @@ export function discoverReliefClusters(
   thresholdKm = DEFAULT_COARSE_THRESHOLD_KM,
   commuteThresholdMin = DEFAULT_COMMUTE_STRAIN_MIN,
 ): CoarseCluster[] {
-  const strained = findStrainedPlaces(trip, commuteThresholdMin);
-  if (strained.length === 0) return [];
-
   const bases = getActiveBases(trip);
-  const strainedIds = new Set(strained.map((p) => p.id));
-  const pullCandidates = trip.places.filter((p) => isEligiblePlace(p) && !strainedIds.has(p.id));
+  if (bases.length === 0) return [];
+
+  const nearestBaseMin = new Map<string, number>();
+  const strained: Place[] = [];
+  const pullCandidates: Place[] = [];
+  for (const p of trip.places) {
+    if (!isEligiblePlace(p)) continue;
+    const minCommute = nearestBaseCommuteMin(p, bases, trip.settings);
+    nearestBaseMin.set(p.id, minCommute);
+    if (minCommute >= commuteThresholdMin) strained.push(p);
+    else pullCandidates.push(p);
+  }
+  if (strained.length === 0) return [];
 
   const raw = coarseClusterPlaces(strained, thresholdKm);
 
   const clusters = raw.map((c) => {
+    const centerPlace = candidatePlace(c.center.lat, c.center.lng);
     const pulled = pullCandidates.filter((sp) => {
       const nearCluster =
         haversineKm(sp.lat, sp.lng, c.center.lat, c.center.lng) <= thresholdKm ||
         c.places.some((ap) => haversineKm(sp.lat, sp.lng, ap.lat, ap.lng) <= thresholdKm);
       if (!nearCluster) return false;
-      if (bases.length === 0) return true;
-      const fromCandidate = heuristicEntry(candidatePlace(c.center.lat, c.center.lng), sp, trip.settings).minutes;
-      return fromCandidate <= nearestBaseCommuteMin(sp, bases, trip.settings);
+      const fromCandidate = heuristicEntry(centerPlace, sp, trip.settings).minutes;
+      return fromCandidate <= nearestBaseMin.get(sp.id)!;
     });
 
     if (pulled.length === 0) return c;
@@ -908,16 +932,16 @@ export function discoverReliefClusters(
     };
   });
 
-  const severity = (c: CoarseCluster): number => {
+  const scored = clusters.map((c) => {
     const workload = estimateClusterWorkloadMin(c, trip.settings);
-    const excess = c.places.reduce(
-      (sum, p) => sum + Math.max(0, nearestBaseCommuteMin(p, bases, trip.settings) - commuteThresholdMin),
-      0,
-    );
-    return workload * (excess + 1);
-  };
-
-  return clusters.sort((a, b) => severity(b) - severity(a));
+    let excess = 0;
+    for (const p of c.places) {
+      excess += Math.max(0, (nearestBaseMin.get(p.id) ?? 0) - commuteThresholdMin);
+    }
+    return { cluster: c, severity: workload * (excess + 1) };
+  });
+  scored.sort((a, b) => b.severity - a.severity);
+  return scored.map((s) => s.cluster);
 }
 
 /**

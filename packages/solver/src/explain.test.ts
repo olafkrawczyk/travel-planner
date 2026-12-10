@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildProblem } from "./matrix";
-import { classifyUnscheduled } from "./explain";
+import { classifyUnscheduled, createExplainCache, explainUnscheduled } from "./explain";
 import type { State } from "./alns";
 import { DEG_PER_KM, place, trip } from "./testUtils";
 
@@ -101,5 +101,35 @@ describe("classifyUnscheduled: clusterFirst region-aware diagnostic (task 1.3)",
     const state: State = { days: [["a0"]], pool: ["b0"] };
 
     expect(classifyUnscheduled(problem, state, "b0")).toBe("window_conflict");
+  });
+});
+
+describe("explainUnscheduled caching and multi-unscheduled parity", () => {
+  it("shared ExplainCache produces identical explanations to uncached calls across multiple unscheduled places", () => {
+    const t = trip({
+      places: [
+        place({ ...HERE, id: "s0", dwellMin: 180, priority: 1 }),
+        place({ ...HERE, id: "s1", dwellMin: 180, priority: 1 }),
+        place({ ...HERE, id: "u0", dwellMin: 120, priority: 2 }),
+        place({ ...FAR, id: "u1", dwellMin: 90, priority: 3 }),
+        place({ ...HERE, id: "u2", dwellMin: 150, priority: 2 }),
+        place({ ...HERE, id: "baseA", category: "hotel", dwellMin: 0 }),
+      ],
+      days: [
+        { id: "d1", start: "09:00", end: "15:30" },
+        { id: "d2", start: "09:00", end: "15:30" },
+      ],
+    });
+    const problem = buildProblem(t);
+    const state: State = { days: [["s0"], ["s1"]], pool: ["u0", "u1", "u2"] };
+    const cache = createExplainCache();
+
+    for (const id of state.pool) {
+      const reason = classifyUnscheduled(problem, state, id);
+      const cached = explainUnscheduled(problem, state, id, reason, cache);
+      const uncached = explainUnscheduled(problem, state, id, reason);
+      expect(cached).toBe(uncached);
+    }
+    expect(cache.dayFreeMin.size).toBe(2);
   });
 });
