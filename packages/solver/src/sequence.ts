@@ -1,6 +1,150 @@
-import type { Leg, Place, Stop, UnscheduledReason } from "@app/domain";
+import type { Day, Leg, Place, Stop, UnscheduledReason } from "@app/domain";
 import { formatHHMM, parseHHMM, windowsForDate } from "@app/domain";
 import { type Problem, reasonFor } from "./matrix";
+
+export interface CachedDay {
+  dayRef: Day | null;
+  dayIdx: number;
+  startMin: number;
+  endMin: number;
+  windowMin: number;
+  midnightLimit: number;
+  startNodeIdx: number;
+  endNodeIdx: number;
+  hasCar: boolean;
+  hasForcedPlace: boolean;
+}
+
+export interface CachedPlace {
+  place: Place;
+  placeIdx: number;
+  nodeIdx: number;
+  dwellMin: number;
+  apptDayId: string | null;
+  apptStartMin: number;
+  forceDayId: string | null;
+  hasWindows: boolean;
+}
+
+export interface SolverCache {
+  dayIdxById: Map<string, number>;
+  days: CachedDay[];
+  placeById: Map<string, CachedPlace>;
+  /** Lazily parsed numeric opening windows `[open0, close0, ...]` keyed by `placeIdx * dayCount + dayIdx`. */
+  windowsCache: (Int32Array | null | undefined)[];
+  dayCount: number;
+}
+
+export interface TimesMetrics {
+  feasible: boolean;
+  hardFeasible: boolean;
+  travelMin: number;
+  waitMin: number;
+  endMin: number;
+  budgetEndMin: number;
+}
+
+const solverCacheMap = new WeakMap<Problem, SolverCache>();
+
+function buildCachedPlace(problem: Problem, place: Place, placeIdx: number): CachedPlace {
+  return {
+    place,
+    placeIdx,
+    nodeIdx: problem.matrix.indexOf.get(place.id) ?? -1,
+    dwellMin: place.dwellMin,
+    apptDayId: place.appointment ? place.appointment.dayId : null,
+    apptStartMin: place.appointment ? parseHHMM(place.appointment.start) : -1,
+    forceDayId: place.forceDayId ?? null,
+    hasWindows:
+      place.openingHoursWeekly !== undefined ||
+      (place.openingHoursClosedDates !== undefined && place.openingHoursClosedDates.length > 0) ||
+      place.openingHours !== undefined,
+  };
+}
+
+function buildCachedDay(problem: Problem, day: DayWindow, dayIdx: number, dayRef: Day | null): CachedDay {
+  const startMin = parseHHMM(day.start);
+  const endMin = parseHHMM(day.end);
+  const startNode = day.startLocation === "base" ? day.baseStartId : day.startLocation;
+  const endNode = day.endLocation === "base" ? day.baseEndId : day.endLocation;
+  return {
+    dayRef, dayIdx, startMin, endMin,
+    windowMin: Math.max(0, endMin - startMin),
+    midnightLimit: Math.max(MIDNIGHT_MIN, endMin) + 1e-9,
+    startNodeIdx: problem.matrix.indexOf.get(startNode) ?? -1,
+    endNodeIdx: problem.matrix.indexOf.get(endNode) ?? -1,
+    hasCar: problem.matrix.hasCar(dayIdx),
+    hasForcedPlace: dayRef === null,
+  };
+}
+
+/** Lazy per-Problem numeric cache (day windows, place metadata, parsed opening hours). */
+export function getSolverCache(problem: Problem): SolverCache {
+  let cache = solverCacheMap.get(problem);
+  if (cache) return cache;
+
+  const dayList = problem.dayList;
+  const dayCount = dayList.length;
+  const dayIdxById = new Map<string, number>();
+  const days: CachedDay[] = new Array(dayCount);
+  for (let d = 0; d < dayCount; d++) {
+    const day = dayList[d]!;
+    dayIdxById.set(day.id, d);
+    days[d] = buildCachedDay(problem, day, d, day);
+  }
+
+  const placeById = new Map<string, CachedPlace>();
+  let placeIdx = 0;
+  for (const place of problem.placesById.values()) {
+    const cp = buildCachedPlace(problem, place, placeIdx++);
+    placeById.set(place.id, cp);
+    if (cp.forceDayId !== null) {
+      const fIdx = dayIdxById.get(cp.forceDayId);
+      if (fIdx !== undefined) days[fIdx]!.hasForcedPlace = true;
+    }
+  }
+
+  cache = { dayIdxById, days, placeById, windowsCache: new Array(placeIdx * dayCount), dayCount };
+  solverCacheMap.set(problem, cache);
+  return cache;
+}
+
+function resolveDay(cache: SolverCache, problem: Problem, day: DayWindow): CachedDay {
+  const dayIdx = cache.dayIdxById.get(day.id) ?? -1;
+  const cached = dayIdx >= 0 ? cache.days[dayIdx] : undefined;
+  return cached && cached.dayRef === day ? cached : buildCachedDay(problem, day, dayIdx, null);
+}
+
+function getCachedPlace(cache: SolverCache, problem: Problem, placeId: string): CachedPlace {
+  let cp = cache.placeById.get(placeId);
+  if (!cp) {
+    cp = buildCachedPlace(problem, problem.placesById.get(placeId)!, -1);
+    cache.placeById.set(placeId, cp);
+  }
+  return cp;
+}
+
+function parseWindowsToInt32(place: Place, date: string): Int32Array | null {
+  const ws = windowsForDate(place, date);
+  if (!ws || ws.length === 0) return null;
+  const arr = new Int32Array(ws.length * 2);
+  for (let i = 0; i < ws.length; i++) {
+    arr[i * 2] = parseHHMM(ws[i]!.start);
+    arr[i * 2 + 1] = parseHHMM(ws[i]!.end);
+  }
+  return arr;
+}
+
+function getParsedWindows(cache: SolverCache, cp: CachedPlace, d: CachedDay, dayDate: string): Int32Array | null {
+  if (d.dayRef === null || d.dayIdx < 0 || cp.placeIdx < 0) return parseWindowsToInt32(cp.place, dayDate);
+  const slot = cp.placeIdx * cache.dayCount + d.dayIdx;
+  let parsed = cache.windowsCache[slot];
+  if (parsed === undefined) {
+    parsed = parseWindowsToInt32(cp.place, dayDate);
+    cache.windowsCache[slot] = parsed;
+  }
+  return parsed;
+}
 
 export interface SequenceResult {
   /** Feasible, time-ordered place ids that fit in the day. */
@@ -107,6 +251,164 @@ export function feasibleVisit(
 /** Latest minute any day may end at: emitted HH:MM times wrap at 24:00. */
 export const MIDNIGHT_MIN = 24 * 60;
 
+/** Zero-allocation forward propagation (hard constraints only; no Stop/Leg/formatHHMM allocations). */
+function simulateMetrics(
+  problem: Problem,
+  cache: SolverCache,
+  d: CachedDay,
+  day: DayWindow,
+  order: readonly string[],
+  orderLen: number,
+  ignoreWindows: boolean,
+  skipForcedDayId: string | null,
+): { hardFeasible: boolean; travelMin: number; waitMin: number; endMin: number } {
+  const matrix = problem.matrix;
+  const entries = matrix.entries;
+  const useEntriesDirect = !d.hasCar || problem.settings.carOnly;
+  const dayId = day.id;
+  const dayDate = day.date;
+  const startNode = day.startLocation === "base" ? day.baseStartId : day.startLocation;
+  const endNode = day.endLocation === "base" ? day.baseEndId : day.endLocation;
+
+  let travelMin = 0;
+  let waitMin = 0;
+  let t = d.startMin;
+  let prevNodeIdx = d.startNodeIdx;
+  let prevNodeId = startNode;
+  let visitedCount = 0;
+
+  for (let i = 0; i < orderLen; i++) {
+    const placeId = order[i]!;
+    const cp = getCachedPlace(cache, problem, placeId);
+    if (skipForcedDayId !== null && cp.forceDayId === skipForcedDayId) continue;
+    visitedCount++;
+
+    const m = useEntriesDirect
+      ? prevNodeIdx >= 0 && cp.nodeIdx >= 0
+        ? entries[prevNodeIdx]![cp.nodeIdx]!.minutes
+        : 0
+      : matrix.minutesForDay(prevNodeId, placeId, d.dayIdx);
+    const arriveAbs = t + m;
+    travelMin += m;
+
+    if (cp.apptDayId !== null && cp.apptDayId !== dayId) {
+      return { hardFeasible: false, travelMin, waitMin, endMin: Number.POSITIVE_INFINITY };
+    }
+    let rawArrive = arriveAbs;
+    let visitStart = arriveAbs;
+    let wait = 0;
+    if (!ignoreWindows) {
+      if (cp.apptStartMin >= 0) {
+        const appt = cp.apptStartMin;
+        if (arriveAbs > appt) {
+          return { hardFeasible: false, travelMin, waitMin, endMin: Number.POSITIVE_INFINITY };
+        }
+        rawArrive = appt;
+        visitStart = appt;
+        wait = appt - arriveAbs;
+      }
+      if (cp.hasWindows && dayDate) {
+        const windows = getParsedWindows(cache, cp, d, dayDate);
+        if (windows !== null) {
+          if (cp.apptStartMin >= 0) {
+            const appt = cp.apptStartMin;
+            let fits = false;
+            for (let w = 0; w < windows.length; w += 2) {
+              if (appt >= windows[w]! && appt + cp.dwellMin <= windows[w + 1]!) {
+                fits = true;
+                break;
+              }
+            }
+            if (!fits) return { hardFeasible: false, travelMin, waitMin, endMin: Number.POSITIVE_INFINITY };
+          } else {
+            let matched = false;
+            for (let w = 0; w < windows.length; w += 2) {
+              const start = Math.max(rawArrive, windows[w]!);
+              if (start + cp.dwellMin <= windows[w + 1]!) {
+                visitStart = start;
+                wait += start - rawArrive;
+                matched = true;
+                break;
+              }
+            }
+            if (!matched) return { hardFeasible: false, travelMin, waitMin, endMin: Number.POSITIVE_INFINITY };
+          }
+        }
+      }
+    }
+
+    waitMin += wait;
+    t = visitStart + cp.dwellMin;
+    prevNodeIdx = cp.nodeIdx;
+    prevNodeId = placeId;
+  }
+
+  if (visitedCount > 0) {
+    const m = useEntriesDirect
+      ? prevNodeIdx >= 0 && d.endNodeIdx >= 0
+        ? entries[prevNodeIdx]![d.endNodeIdx]!.minutes
+        : 0
+      : matrix.minutesForDay(prevNodeId, endNode, d.dayIdx);
+    travelMin += m;
+    t += m;
+  }
+
+  return { hardFeasible: true, travelMin, waitMin, endMin: t };
+}
+
+function hasForcedInOrder(cache: SolverCache, problem: Problem, order: readonly string[], orderLen: number, dayId: string): boolean {
+  for (let i = 0; i < orderLen; i++) {
+    if (getCachedPlace(cache, problem, order[i]!).forceDayId === dayId) return true;
+  }
+  return false;
+}
+
+function resolveBudgetEnd(
+  problem: Problem, cache: SolverCache, d: CachedDay, day: DayWindow,
+  order: readonly string[], orderLen: number, endMin: number, ignoreWindows: boolean,
+): number {
+  if (endMin > d.endMin && d.hasForcedPlace && hasForcedInOrder(cache, problem, order, orderLen, day.id)) {
+    const sub = simulateMetrics(problem, cache, d, day, order, orderLen, ignoreWindows, day.id);
+    return Math.min(endMin, sub.hardFeasible ? sub.endMin : d.startMin);
+  }
+  return endMin;
+}
+
+function computeTimesMetricsLen(
+  problem: Problem, day: DayWindow, order: readonly string[], orderLen: number,
+  relaxBudget = false, ignoreWindows = false,
+): TimesMetrics {
+  const cache = getSolverCache(problem);
+  const d = resolveDay(cache, problem, day);
+  const sim = simulateMetrics(problem, cache, d, day, order, orderLen, ignoreWindows, null);
+  if (!sim.hardFeasible) {
+    return { feasible: false, hardFeasible: false, travelMin: sim.travelMin, waitMin: sim.waitMin, endMin: sim.endMin, budgetEndMin: Number.POSITIVE_INFINITY };
+  }
+  const budgetEndMin = resolveBudgetEnd(problem, cache, d, day, order, orderLen, sim.endMin, ignoreWindows);
+  return {
+    feasible: sim.endMin <= d.midnightLimit && (relaxBudget || budgetEndMin <= d.endMin),
+    hardFeasible: true,
+    travelMin: sim.travelMin,
+    waitMin: sim.waitMin,
+    endMin: sim.endMin,
+    budgetEndMin,
+  };
+}
+
+/**
+ * Zero-allocation numeric equivalent of `computeTimes` for inner solver loops:
+ * skips building `Stop`/`Leg` objects and `formatHHMM` strings.
+ */
+export function computeTimesMetrics(
+  problem: Problem,
+  day: DayWindow,
+  order: readonly string[],
+  relaxBudget = false,
+  ignoreWindows = false,
+): TimesMetrics {
+  return computeTimesMetricsLen(problem, day, order, order.length, relaxBudget, ignoreWindows);
+}
+
 /**
  * Forward time propagation over an order. Appointment windows are hard and
  * only apply on the appointment's own day; an appointment place appearing on
@@ -144,19 +446,13 @@ export function computeTimes(
    */
   budgetEndMin: number;
 } {
-  const sim = simulate(problem, day, order, ignoreWindows);
+  const cache = getSolverCache(problem);
+  const d = resolveDay(cache, problem, day);
+  const sim = simulate(problem, day, order, ignoreWindows, d.dayIdx, d.startMin);
   if (!sim.hardFeasible) return { ...sim, feasible: false, budgetEndMin: Number.POSITIVE_INFINITY };
-  const dayEnd = parseHHMM(day.end);
-  let budgetEndMin = sim.endMin;
-  if (sim.endMin > dayEnd && order.some((id) => problem.placesById.get(id)?.forceDayId === day.id)) {
-    const nonForced = order.filter((id) => problem.placesById.get(id)?.forceDayId !== day.id);
-    const sub = simulate(problem, day, nonForced, ignoreWindows);
-    const subEnd = sub.hardFeasible ? sub.endMin : parseHHMM(day.start);
-    budgetEndMin = Math.min(sim.endMin, subEnd);
-  }
-  const withinMidnight = sim.endMin <= Math.max(MIDNIGHT_MIN, dayEnd) + 1e-9;
+  const budgetEndMin = resolveBudgetEnd(problem, cache, d, day, order, order.length, sim.endMin, ignoreWindows);
   return {
-    feasible: withinMidnight && (relaxBudget || budgetEndMin <= dayEnd),
+    feasible: sim.endMin <= d.midnightLimit && (relaxBudget || budgetEndMin <= d.endMin),
     stops: sim.stops,
     legs: sim.legs,
     travelMin: sim.travelMin,
@@ -169,7 +465,7 @@ export function computeTimes(
 /** Minutes a day's order runs past its soft budget (see `computeTimes`'s `budgetEndMin`). */
 export function budgetOverrunMin(problem: Problem, day: DayWindow, times: { budgetEndMin: number }): number {
   if (!Number.isFinite(times.budgetEndMin)) return 0;
-  return Math.max(0, times.budgetEndMin - parseHHMM(day.end));
+  return Math.max(0, times.budgetEndMin - resolveDay(getSolverCache(problem), problem, day).endMin);
 }
 
 /** Raw forward propagation (hard constraints only; no soft-budget check). */
@@ -178,8 +474,9 @@ function simulate(
   day: DayWindow,
   order: string[],
   ignoreWindows: boolean,
+  dayIdx: number,
+  dayStart: number,
 ): { hardFeasible: boolean; stops: Stop[]; legs: Leg[]; travelMin: number; waitMin: number; endMin: number } {
-  const dayStart = parseHHMM(day.start);
   const startNode = day.startLocation === "base" ? day.baseStartId : day.startLocation;
   const endNode = day.endLocation === "base" ? day.baseEndId : day.endLocation;
 
@@ -189,8 +486,6 @@ function simulate(
   let waitMin = 0;
   let t = dayStart;
   let prevNode = startNode;
-
-  const dayIdx = problem.dayList.findIndex((d) => d.id === day.id);
 
   for (const placeId of order) {
     const place = problem.placesById.get(placeId)!;
@@ -231,23 +526,32 @@ function simulate(
   return { hardFeasible: true, stops, legs, travelMin, waitMin, endMin: t };
 }
 
-/** Cheapest feasible insertion cost of `placeId` at `pos`; null if infeasible. */
-function insertionDelta(
-  problem: Problem,
-  day: DayWindow,
-  order: string[],
-  placeId: string,
-  pos: number,
-): number | null {
-  const trial = [...order.slice(0, pos), placeId, ...order.slice(pos)];
-  const times = computeTimes(problem, day, trial);
-  if (!times.feasible) return null;
-  return problem.weights.travel * times.travelMin + problem.weights.wait * times.waitMin;
+/** Relative order of pinned ids inside `order` (for pin-preservation checks). */
+function pinnedSignature(order: readonly string[], pinnedSet: Set<string>): string[] {
+  const sig: string[] = [];
+  for (let i = 0; i < order.length; i++) {
+    const id = order[i]!;
+    if (pinnedSet.has(id)) sig.push(id);
+  }
+  return sig;
 }
 
-/** Relative order of pinned ids inside `order` (for pin-preservation checks). */
-function pinnedSignature(order: string[], pinnedSet: Set<string>): string[] {
-  return order.filter((id) => pinnedSet.has(id));
+/** In-place pin-preservation check avoiding `.filter().join("|")` allocations. */
+function matchesPinnedOrder(
+  trial: readonly string[],
+  len: number,
+  pinnedSet: Set<string>,
+  expected: readonly string[],
+): boolean {
+  let k = 0;
+  for (let i = 0; i < len; i++) {
+    const id = trial[i]!;
+    if (pinnedSet.has(id)) {
+      if (id !== expected[k]) return false;
+      k++;
+    }
+  }
+  return k === expected.length;
 }
 
 /**
@@ -262,18 +566,22 @@ export function sequenceDay(
   day: DayWindow,
   candidates: string[],
 ): SequenceResult {
+  const cache = getSolverCache(problem);
   const pinned = day.pinnedOrder ?? [];
   const pinnedSet = new Set(pinned);
   const candidateSet = new Set(candidates);
+  const wTravel = problem.weights.travel;
+  const wWait = problem.weights.wait;
 
   const dropped: { placeId: string; reason: UnscheduledReason }[] = [];
 
   const pinnedInDay = pinned.filter((id) => candidateSet.has(id));
   const appointmentPlaces = candidates
     .filter((id) => !pinnedSet.has(id) && problem.placesById.get(id)?.appointment)
-    .sort((a, b) =>
-      parseHHMM(problem.placesById.get(a)!.appointment!.start) -
-      parseHHMM(problem.placesById.get(b)!.appointment!.start),
+    .sort(
+      (a, b) =>
+        getCachedPlace(cache, problem, a).apptStartMin -
+        getCachedPlace(cache, problem, b).apptStartMin,
     );
   // Places forced onto this day (Place.forceDayId) go before the free ones:
   // they are an explicit user placement and must claim their slot first.
@@ -290,7 +598,8 @@ export function sequenceDay(
       return pb.dwellMin - pa.dwellMin;
     });
 
-  let order: string[] = [];
+  const order: string[] = [];
+  const trialBuf: string[] = [];
   let lastPinnedIdx = -1;
 
   const tryInsert = (placeId: string, minPosInclusive: number): boolean => {
@@ -299,21 +608,35 @@ export function sequenceDay(
       dropped.push({ placeId, reason: "unreachable" });
       return false;
     }
+    const curLen = order.length;
+    const trialLen = curLen + 1;
+    const startPos = Math.max(0, minPosInclusive);
+    for (let k = 0; k < startPos; k++) trialBuf[k] = order[k]!;
+    trialBuf[startPos] = placeId;
+    for (let k = startPos; k < curLen; k++) trialBuf[k + 1] = order[k]!;
+
     let bestPos = -1;
     let bestCost = Number.POSITIVE_INFINITY;
-    for (let pos = Math.max(0, minPosInclusive); pos <= order.length; pos++) {
-      const cost = insertionDelta(problem, day, order, placeId, pos);
-      // On ties prefer the later position (stable append semantics).
-      if (cost !== null && cost <= bestCost) {
-        bestCost = cost;
-        bestPos = pos;
+    for (let pos = startPos; pos <= curLen; pos++) {
+      if (pos > startPos) {
+        trialBuf[pos - 1] = trialBuf[pos]!;
+        trialBuf[pos] = placeId;
+      }
+      const times = computeTimesMetricsLen(problem, day, trialBuf, trialLen);
+      if (times.feasible) {
+        const cost = wTravel * times.travelMin + wWait * times.waitMin;
+        // On ties prefer the later position (stable append semantics).
+        if (cost <= bestCost) {
+          bestCost = cost;
+          bestPos = pos;
+        }
       }
     }
     if (bestPos < 0) {
       dropped.push({ placeId, reason: reasonFor(place) });
       return false;
     }
-    order = [...order.slice(0, bestPos), placeId, ...order.slice(bestPos)];
+    order.splice(bestPos, 0, placeId);
     return true;
   };
 
@@ -335,47 +658,55 @@ export function sequenceDay(
 
   // Improvement: Or-opt (relocate 1-3 place segments) + 2-opt (reverse),
   // accepted only when feasible, pin-preserving and cheaper.
-  const baseTimes = computeTimes(problem, day, order);
-  let bestCost = problem.weights.travel * baseTimes.travelMin + problem.weights.wait * baseTimes.waitMin;
+  const n = order.length;
+  const baseTimes = computeTimesMetricsLen(problem, day, order, n);
+  let bestCost = wTravel * baseTimes.travelMin + wWait * baseTimes.waitMin;
+  const expectedPinned = pinnedSet.size > 1 ? pinnedSignature(order, pinnedSet) : null;
+  const checkPins = expectedPinned !== null && expectedPinned.length > 1;
+  const withoutBuf: string[] = n > 1 ? new Array<string>(n) : [];
+  const segBuf: [string, string, string] = ["", "", ""];
 
-  let improved = true;
+  let improved = n > 1;
   let guard = 0;
   while (improved && guard++ < 50) {
     improved = false;
-    for (let i = 0; i < order.length; i++) {
-      for (let len = 1; len <= 3 && i + len <= order.length; len++) {
-        const seg = order.slice(i, i + len);
-        const without = [...order.slice(0, i), ...order.slice(i + len)];
-        for (let pos = 0; pos <= without.length; pos++) {
+    for (let i = 0; i < n; i++) {
+      for (let len = 1; len <= 3 && i + len <= n; len++) {
+        for (let s = 0; s < len; s++) segBuf[s] = order[i + s]!;
+        const m = n - len;
+        for (let k = 0; k < i; k++) withoutBuf[k] = order[k]!;
+        for (let k = i + len; k < n; k++) withoutBuf[k - len] = order[k]!;
+        for (let pos = 0; pos <= m; pos++) {
           if (pos === i || pos === i + len) continue; // identical reinsertion position
-          const trial = [...without.slice(0, pos), ...seg, ...without.slice(pos)];
-          if (pinnedSignature(trial, pinnedSet).join("|") !== pinnedSignature(order, pinnedSet).join("|")) continue;
-          const times = computeTimes(problem, day, trial);
+          let w = 0;
+          for (let k = 0; k < pos; k++) trialBuf[w++] = withoutBuf[k]!;
+          for (let s = 0; s < len; s++) trialBuf[w++] = segBuf[s]!;
+          for (let k = pos; k < m; k++) trialBuf[w++] = withoutBuf[k]!;
+          if (checkPins && !matchesPinnedOrder(trialBuf, n, pinnedSet, expectedPinned!)) continue;
+          const times = computeTimesMetricsLen(problem, day, trialBuf, n);
           if (!times.feasible) continue;
-          const cost = problem.weights.travel * times.travelMin + problem.weights.wait * times.waitMin;
+          const cost = wTravel * times.travelMin + wWait * times.waitMin;
           if (cost < bestCost - 1e-9) {
             bestCost = cost;
-            order = trial;
+            for (let k = 0; k < n; k++) order[k] = trialBuf[k]!;
             improved = true;
           }
         }
       }
     }
     // 2-opt: reverse a segment.
-    for (let i = 0; i < order.length - 1; i++) {
-      for (let j = i + 1; j < order.length; j++) {
-        const trial = [
-          ...order.slice(0, i),
-          ...order.slice(i, j + 1).reverse(),
-          ...order.slice(j + 1),
-        ];
-        if (pinnedSignature(trial, pinnedSet).join("|") !== pinnedSignature(order, pinnedSet).join("|")) continue;
-        const times = computeTimes(problem, day, trial);
+    for (let i = 0; i < n - 1; i++) {
+      for (let j = i + 1; j < n; j++) {
+        for (let k = 0; k < i; k++) trialBuf[k] = order[k]!;
+        for (let k = 0; k <= j - i; k++) trialBuf[i + k] = order[j - k]!;
+        for (let k = j + 1; k < n; k++) trialBuf[k] = order[k]!;
+        if (checkPins && !matchesPinnedOrder(trialBuf, n, pinnedSet, expectedPinned!)) continue;
+        const times = computeTimesMetricsLen(problem, day, trialBuf, n);
         if (!times.feasible) continue;
-        const cost = problem.weights.travel * times.travelMin + problem.weights.wait * times.waitMin;
+        const cost = wTravel * times.travelMin + wWait * times.waitMin;
         if (cost < bestCost - 1e-9) {
           bestCost = cost;
-          order = trial;
+          for (let k = 0; k < n; k++) order[k] = trialBuf[k]!;
           improved = true;
         }
       }
@@ -383,7 +714,7 @@ export function sequenceDay(
   }
 
   const times = computeTimes(problem, day, order);
-  const dayEnd = parseHHMM(day.end);
+  const dayEnd = resolveDay(cache, problem, day).endMin;
   return {
     order,
     dropped,

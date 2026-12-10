@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildProblem } from "./matrix";
-import { sequenceDay } from "./sequence";
+import { computeTimes, computeTimesMetrics, sequenceDay } from "./sequence";
 import { day, place, trip } from "./testUtils";
 
 const TOKYO = { lat: 35.68, lng: 139.69 };
@@ -220,5 +220,81 @@ describe("weights.travel is threaded through insertion cost (not silently treate
 
     const normal = sequenceDay(tradeoffProblem(1), tradeoffProblem(1).dayList[0]!, ["B", "C"]);
     expect(normal.order).toEqual(["B", "C"]);
+  });
+});
+
+describe("computeTimesMetrics parity with computeTimes", () => {
+  it("matches computeTimes across appointments, opening windows, forceDayId, car rentals, and synthetic days", () => {
+    const places = [
+      place({ id: "baseA", lat: 35.68, lng: 139.69, category: "hotel", dwellMin: 0 }),
+      place({
+        id: "open1",
+        lat: 35.69,
+        lng: 139.70,
+        dwellMin: 60,
+        openingHours: { "2026-04-01": [{ start: "10:00", end: "17:00" }] },
+      }),
+      place({
+        id: "appt1",
+        lat: 35.70,
+        lng: 139.71,
+        dwellMin: 60,
+        appointment: { dayId: "d1", start: "14:00" },
+        openingHours: { "2026-04-01": [{ start: "13:00", end: "17:00" }] },
+      }),
+      place({
+        id: "forced1",
+        lat: 35.71,
+        lng: 139.72,
+        dwellMin: 240,
+        forceDayId: "d1",
+      }),
+      place({
+        id: "closed1",
+        lat: 35.685,
+        lng: 139.695,
+        dwellMin: 60,
+        openingHoursClosedDates: ["2026-04-01"],
+      }),
+    ];
+    const t = trip({
+      places,
+      days: [
+        day({ id: "d1", date: "2026-04-01", start: "09:00", end: "17:00" }),
+        day({ id: "d2", date: "2026-04-02", start: "09:00", end: "17:00" }),
+      ],
+      carRentals: [{ id: "r1", startDate: "2026-04-02", endDate: "2026-04-02" }],
+    });
+    const problem = buildProblem(t);
+    const orders = [
+      [],
+      ["open1"],
+      ["open1", "appt1"],
+      ["appt1", "open1"],
+      ["open1", "appt1", "forced1"],
+      ["forced1", "open1"],
+      ["closed1"],
+      ["open1", "closed1"],
+    ];
+    const testDays = [
+      problem.dayList[0]!,
+      problem.dayList[1]!,
+      { ...problem.dayList[0]!, end: "14:30" }, // synthetic DayWindow bypassing cache
+    ];
+    for (const d of testDays) {
+      for (const order of orders) {
+        for (const relaxBudget of [false, true]) {
+          for (const ignoreWindows of [false, true]) {
+            const full = computeTimes(problem, d, order, relaxBudget, ignoreWindows);
+            const fast = computeTimesMetrics(problem, d, order, relaxBudget, ignoreWindows);
+            expect(fast.feasible).toBe(full.feasible);
+            expect(fast.travelMin).toBe(full.travelMin);
+            expect(fast.waitMin).toBe(full.waitMin);
+            expect(fast.endMin).toBe(full.endMin);
+            expect(fast.budgetEndMin).toBe(full.budgetEndMin);
+          }
+        }
+      }
+    }
   });
 });
