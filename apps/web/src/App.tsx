@@ -1,15 +1,21 @@
-import { useEffect } from "react";
-import { newTripId } from "@app/domain";
+import { Suspense, lazy, useEffect } from "react";
 import { useStore } from "./store";
 import { TripList } from "./components/TripList";
-import { TripScreen } from "./components/TripScreen";
-import { MobileTripScreen } from "./components/phone/MobileTripScreen";
 import { useIsPhone } from "./phone/layout";
-import { DevPanel } from "./components/DevPanel";
 import { LiveRegion } from "./components/LiveRegion";
 import { ToastStack } from "./components/ToastStack";
 import { ErrorBoundary, CrashFallbackShell, type CrashFallbackProps } from "./components/ErrorBoundary";
 import { decodeTrip, downloadJson, FRAGMENT_PREFIX, parseShareHash, ShareError, type ShareErrorCode } from "./share";
+
+const TripScreen = lazy(() =>
+  import("./components/TripScreen").then((m) => ({ default: m.TripScreen })),
+);
+const MobileTripScreen = lazy(() =>
+  import("./components/phone/MobileTripScreen").then((m) => ({ default: m.MobileTripScreen })),
+);
+const DevPanel = lazy(() =>
+  import("./components/DevPanel").then((m) => ({ default: m.DevPanel })),
+);
 
 /** Plain-language cause for each typed `ShareError` code (P2 #6) — share.ts
  *  already classifies exactly why a share link failed to open; this maps
@@ -158,7 +164,8 @@ function AppCrashFallback({ error, errorInfo, retry }: CrashFallbackProps) {
 
 export function App() {
   const init = useStore((s) => s.init);
-  const currentTrip = useStore((s) => s.currentTrip);
+  const hasCurrentTrip = useStore((s) => s.currentTrip !== null);
+  const devPanelOpen = useStore((s) => s.devPanelOpen);
   const setToast = useStore((s) => s.setToast);
   const undo = useStore((s) => s.undo);
   const redo = useStore((s) => s.redo);
@@ -188,13 +195,9 @@ export function App() {
       void (async () => {
         try {
           const json = await decodeTrip(hash);
-          // Fresh local id: importing the same link twice (or in the source
-          // browser) must never overwrite the existing trip. decodeTrip already
-          // guarantees JSON, so this parse cannot throw.
-          const trip = JSON.parse(json) as Record<string, unknown>;
-          trip.id = newTripId();
-          // importTripJson validates against the schema (same as file import).
-          const ok = await importTripJson(JSON.stringify(trip));
+          // importTripJson validates against the schema and unconditionally
+          // assigns a fresh local trip id (see LocalRepository.importJson).
+          const ok = await importTripJson(json);
           // On success importTripJson already toasts ("Trip imported as a
           // new copy"); every toast write is shown now, so don't add a second.
           if (!ok) setToast("Could not import shared trip — invalid trip data");
@@ -244,9 +247,19 @@ export function App() {
        *  and a save-failure or solve-failure toast should still be visible
        *  even if TripScreen/TripList itself crashes. */}
       <ErrorBoundary fallback={(props) => <AppCrashFallback {...props} />}>
-        {currentTrip ? isPhone ? <MobileTripScreen /> : <TripScreen /> : <TripList />}
+        {hasCurrentTrip ? (
+          <Suspense fallback={<div className="trip-loading" role="status" aria-label="Loading trip…" />}>
+            {isPhone ? <MobileTripScreen /> : <TripScreen />}
+          </Suspense>
+        ) : (
+          <TripList />
+        )}
       </ErrorBoundary>
-      <DevPanel />
+      {devPanelOpen && (
+        <Suspense fallback={null}>
+          <DevPanel />
+        </Suspense>
+      )}
       <ToastStack />
     </>
   );

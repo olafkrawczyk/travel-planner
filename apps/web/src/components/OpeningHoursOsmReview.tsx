@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { DayPattern, TimeWindow, Weekday, WeeklyPattern } from "@app/domain";
-import { OverpassClient, expandOpeningHours, deriveWeeklyProposal, type WeeklyProposal } from "@app/geo";
+import { OverpassClient, type WeeklyProposal } from "@app/geo";
 import { WEEKDAY_LABELS, WEEKDAY_ORDER } from "./OpeningHoursEditor";
 
 /** The current weekly/exceptions state the OSM proposal is diffed against —
@@ -150,6 +150,7 @@ export function OpeningHoursOsmReview({
         setNote(FAILURE_COPY.noTag);
         return;
       }
+      const { expandOpeningHours, deriveWeeklyProposal } = await import("@app/geo/opening-hours");
       const dates = days.map((d) => d.date);
       const expansion = expandOpeningHours(expr, dates);
       if (!expansion) {

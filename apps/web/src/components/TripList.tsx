@@ -1,15 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { MAX_TRIP_DAYS, useStore } from "../store";
 import { localToday, type AnySampleData } from "../tripFactory";
-import { tokyoSample } from "../samples/tokyo";
-import { warsawSample } from "../samples/warsaw";
-import { tokyoHakoneSample } from "../samples/tokyo-hakone";
-import { tokyoGrandSample } from "../samples/tokyo-grand";
-import { tokyoCustomSample } from "../samples/tokyo-custom";
 import { downloadJson } from "../share";
-import { icelandRingSample } from "../samples/iceland-ring";
-
-import { tokyoKawaguchiSample } from "../samples/tokyo-kawaguchi";
 
 
 /** Latest end date the creation form will accept for a given start date,
@@ -29,7 +21,7 @@ function maxEndDate(startDate: string): string | undefined {
  *  variations of the same Tokyo trip and are listed compactly instead. */
 interface SampleDescriptor {
   label: string;
-  data: AnySampleData;
+  load: () => Promise<AnySampleData>;
   blurb: string;
   title: string;
 }
@@ -37,43 +29,43 @@ interface SampleDescriptor {
 const SAMPLES: SampleDescriptor[] = [
   {
     label: "Tokyo & Fuji (5D)",
-    data: tokyoKawaguchiSample,
+    load: () => import("../samples/tokyo-kawaguchi").then((m) => m.tokyoKawaguchiSample),
     blurb: "5 days, 32 places, Shinjuku hotel.",
     title: "Create a 5-day Tokyo & Lake Kawaguchi trip (32 places, Shinjuku hotel)",
   },
   {
     label: "Iceland Ring (12D)",
-    data: icelandRingSample,
+    load: () => import("../samples/iceland-ring").then((m) => m.icelandRingSample),
     blurb: "12 days, 71 places, a new hotel every night.",
     title: "Create a 12-day Iceland Ring Road trip (71 places, new hotel every night)",
   },
   {
     label: "Tokyo",
-    data: tokyoSample,
+    load: () => import("../samples/tokyo").then((m) => m.tokyoSample),
     blurb: "5 days, 24 places, Shinjuku hotel.",
     title: "Create a curated 5-day Tokyo trip (24 places, Shinjuku hotel)",
   },
   {
     label: "Warsaw",
-    data: warsawSample,
+    load: () => import("../samples/warsaw").then((m) => m.warsawSample),
     blurb: "4 days, 22 places, Hotel Bristol.",
     title: "Create a curated 4-day Warsaw trip (22 places, Hotel Bristol)",
   },
   {
     label: "Tokyo & Hakone",
-    data: tokyoHakoneSample,
+    load: () => import("../samples/tokyo-hakone").then((m) => m.tokyoHakoneSample),
     blurb: "5 days, hotel changes to Hakone on day 3.",
     title: "Create a curated 5-day Tokyo → Hakone trip with a mid-trip hotel change (day 3 sleeps in Hakone)",
   },
   {
     label: "Tokyo (100 places)",
-    data: tokyoGrandSample,
+    load: () => import("../samples/tokyo-grand").then((m) => m.tokyoGrandSample),
     blurb: "12 days, 100 places, two hotels.",
     title: "Create a curated 12-day Tokyo trip with 100 places and two hotels (Shinjuku, then Asakusa)",
   },
   {
     label: "Tokyo (custom)",
-    data: tokyoCustomSample,
+    load: () => import("../samples/tokyo-custom").then((m) => m.tokyoCustomSample),
     blurb: "5 days, 20 places, pre-clustered districts.",
     title: "Create a curated 5-day Tokyo trip with pre-defined geographical districts",
   },
@@ -83,6 +75,8 @@ const SAMPLES: SampleDescriptor[] = [
  *  first-run hero; the rest are near-duplicates of the same Tokyo trip and
  *  read better as a compact list (issue: ragged 7-card grid). */
 const FEATURED_SAMPLE_COUNT = 2;
+const FEATURED_SAMPLES = SAMPLES.slice(0, FEATURED_SAMPLE_COUNT);
+const MORE_SAMPLES = SAMPLES.slice(FEATURED_SAMPLE_COUNT);
 
 /** Delete confirms twice removed automatically. */
 const DELETE_CONFIRM_TIMEOUT_MS = 4000;
@@ -134,27 +128,27 @@ function DeleteTripButton({ name, onConfirm }: { name: string; onConfirm: () => 
   );
 }
 
+const ROUTE_HERO_ROWS: { label: string; color: string; y: number; stops: number[] }[] = [
+  { label: "Day 1", color: "var(--day-1)", y: 52, stops: [80, 213, 360, 520, 680, 800] },
+  { label: "Day 2", color: "var(--day-2)", y: 100, stops: [80, 240, 400, 560, 720, 850] },
+  { label: "Day 3", color: "var(--day-3)", y: 148, stops: [80, 220, 380, 510, 670, 790] },
+  { label: "Day 4", color: "var(--day-4)", y: 196, stops: [80, 250, 420, 590, 730, 880] },
+];
+
+const ROUTE_HERO_TICKS = [
+  { x: 80, time: "09:00" },
+  { x: 280, time: "12:00" },
+  { x: 480, time: "15:00" },
+  { x: 680, time: "18:00" },
+  { x: 880, time: "21:00" },
+];
+
 /** A schematic route diagram built only from the day-identity palette: this
  *  is the product's actual subject matter (a multi-day route solved onto a
  *  map, each day in a distinct colour, stops timed leg by leg) rendered as a
  *  static "timetable" strip — the first thing a first-time visitor sees,
  *  before any copy. Purely decorative, so it's hidden from assistive tech. */
-function RouteHero() {
-  const rows: { label: string; color: string; y: number; stops: number[] }[] = [
-    { label: "Day 1", color: "var(--day-1)", y: 52, stops: [80, 213, 360, 520, 680, 800] },
-    { label: "Day 2", color: "var(--day-2)", y: 100, stops: [80, 240, 400, 560, 720, 850] },
-    { label: "Day 3", color: "var(--day-3)", y: 148, stops: [80, 220, 380, 510, 670, 790] },
-    { label: "Day 4", color: "var(--day-4)", y: 196, stops: [80, 250, 420, 590, 730, 880] },
-  ];
-
-  const timeTicks = [
-    { x: 80, time: "09:00" },
-    { x: 280, time: "12:00" },
-    { x: 480, time: "15:00" },
-    { x: 680, time: "18:00" },
-    { x: 880, time: "21:00" },
-  ];
-
+const RouteHero = memo(function RouteHero() {
   return (
     <svg
       className="route-hero"
@@ -165,7 +159,7 @@ function RouteHero() {
       preserveAspectRatio="xMidYMid meet"
     >
       {/* Tabular time ticks and vertical hairline guidelines */}
-      {timeTicks.map((t) => (
+      {ROUTE_HERO_TICKS.map((t) => (
         <g key={t.time}>
           <line
             x1={t.x}
@@ -189,8 +183,8 @@ function RouteHero() {
         </g>
       ))}
 
-      {rows.map((row, i) => {
-        const next = rows[i + 1];
+      {ROUTE_HERO_ROWS.map((row, i) => {
+        const next = ROUTE_HERO_ROWS[i + 1];
         return (
           <g key={row.color}>
             <text
@@ -242,13 +236,86 @@ function RouteHero() {
       })}
     </svg>
   );
+});
+
+/** Default 5-day date window seeded from local "today" (toISOString() is UTC,
+ *  which can be off by one near local midnight outside UTC); the +4 day
+ *  arithmetic stays UTC-based. */
+function defaultTripDates(): { start: string; end: string } {
+  const start = localToday();
+  const end = new Date(Date.parse(`${start}T00:00:00Z`) + 4 * 86_400_000).toISOString().slice(0, 10);
+  return { start, end };
+}
+
+/** Isolated creation form so typing into its inputs does not re-render the
+ *  existing trip list or `RouteHero`. */
+function NewTripForm() {
+  const createTrip = useStore((s) => s.createTrip);
+  const [name, setName] = useState("");
+  const [city, setCity] = useState("");
+  const [dates, setDates] = useState(defaultTripDates);
+
+  return (
+    <form
+      className="trip-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void createTrip(name, city, dates.start, dates.end);
+        setName("");
+        setCity("");
+      }}
+    >
+      <h2>New trip</h2>
+      <label>
+        Name
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Tokyo 2026" required />
+      </label>
+      <label>
+        Starting city
+        <input
+          value={city}
+          onChange={(e) => setCity(e.target.value)}
+          placeholder="e.g. Tokyo — seeds the home base location"
+          required
+        />
+      </label>
+      <div className="row">
+        <label>
+          From
+          <input
+            type="date"
+            value={dates.start}
+            onChange={(e) => setDates((d) => ({ ...d, start: e.target.value }))}
+            required
+          />
+        </label>
+        <label>
+          To
+          <input
+            type="date"
+            value={dates.end}
+            onChange={(e) => setDates((d) => ({ ...d, end: e.target.value }))}
+            max={maxEndDate(dates.start)}
+            title={`Trips are capped at ${MAX_TRIP_DAYS} days`}
+            required
+          />
+        </label>
+      </div>
+      <button type="submit" className="btn-primary">
+        Create trip
+      </button>
+      <p className="hint">
+        One day is generated per date with default 09:00–21:00 hours; the starting city becomes the
+        home base location. Trips are capped at {MAX_TRIP_DAYS} days.
+      </p>
+    </form>
+  );
 }
 
 /** Trip list + creation form + JSON export/import (tasks 7.1 creation, 7.5). */
 export function TripList() {
   const trips = useStore((s) => s.trips);
   const importError = useStore((s) => s.importError);
-  const createTrip = useStore((s) => s.createTrip);
   const openTrip = useStore((s) => s.openTrip);
   const deleteTrip = useStore((s) => s.deleteTrip);
   const exportTripJson = useStore((s) => s.exportTripJson);
@@ -257,15 +324,10 @@ export function TripList() {
   const setToast = useStore((s) => s.setToast);
   const loadSampleTrip = useStore((s) => s.loadSampleTrip);
 
-  const [name, setName] = useState("");
-  const [city, setCity] = useState("");
-  const [start, setStart] = useState("");
-  const [end, setEnd] = useState("");
+  const [loadingSample, setLoadingSample] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const isFirstRun = trips.length === 0;
-  const featuredSamples = SAMPLES.slice(0, FEATURED_SAMPLE_COUNT);
-  const moreSamples = SAMPLES.slice(FEATURED_SAMPLE_COUNT);
 
   // P2 #6: `importError` only ever cleared on a later *successful* import
   // (see store.ts), so a failed import used to leave a permanent red banner
@@ -276,14 +338,18 @@ export function TripList() {
   const [dismissedError, setDismissedError] = useState<string | null>(null);
   const showImportError = importError !== null && importError !== dismissedError;
 
-  useEffect(() => {
-    // Local "today" (toISOString() is the UTC date — off by one near local
-    // midnight outside UTC); the +4 day arithmetic stays UTC-based.
-    const today = localToday();
-    const weekLater = new Date(Date.parse(`${today}T00:00:00Z`) + 4 * 86_400_000).toISOString().slice(0, 10);
-    setStart(today);
-    setEnd(weekLater);
-  }, []);
+  async function handleLoadSample(sample: SampleDescriptor) {
+    if (loadingSample !== null) return;
+    setLoadingSample(sample.label);
+    try {
+      const data = await sample.load();
+      await loadSampleTrip(data);
+    } catch {
+      setToast(`Could not load sample "${sample.label}" — check your connection and try again.`);
+    } finally {
+      setLoadingSample(null);
+    }
+  }
 
   async function handleExport(id: string, tripName: string) {
     const json = await exportTripJson(id);
@@ -319,64 +385,19 @@ export function TripList() {
       )}
 
       <div className="workspace">
-        <form
-          className="trip-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void createTrip(name, city, start, end);
-            setName("");
-            setCity("");
-          }}
-        >
-          <h2>New trip</h2>
-          <label>
-            Name
-            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Tokyo 2026" required />
-          </label>
-          <label>
-            Starting city
-            <input
-              value={city}
-              onChange={(e) => setCity(e.target.value)}
-              placeholder="e.g. Tokyo — seeds the home base location"
-              required
-            />
-          </label>
-          <div className="row">
-            <label>
-              From
-              <input type="date" value={start} onChange={(e) => setStart(e.target.value)} required />
-            </label>
-            <label>
-              To
-              <input
-                type="date"
-                value={end}
-                onChange={(e) => setEnd(e.target.value)}
-                max={maxEndDate(start)}
-                title={`Trips are capped at ${MAX_TRIP_DAYS} days`}
-                required
-              />
-            </label>
-          </div>
-          <button type="submit" className="btn-primary">
-            Create trip
-          </button>
-          <p className="hint">
-            One day is generated per date with default 09:00–21:00 hours; the starting city becomes the
-            home base location. Trips are capped at {MAX_TRIP_DAYS} days.
-          </p>
-        </form>
+        <NewTripForm />
 
         {isFirstRun ? (
           <section className="samples">
             <h2>Start from a sample</h2>
             <div className="samples-featured">
-              {featuredSamples.map((s) => (
+              {FEATURED_SAMPLES.map((s) => (
                 <button
                   key={s.label}
                   className="sample-tile"
-                  onClick={() => void loadSampleTrip(s.data)}
+                  disabled={loadingSample !== null}
+                  aria-busy={loadingSample === s.label}
+                  onClick={() => void handleLoadSample(s)}
                   title={s.title}
                 >
                   <strong>{s.label}</strong>
@@ -385,9 +406,15 @@ export function TripList() {
               ))}
             </div>
             <ul className="samples-more">
-              {moreSamples.map((s) => (
+              {MORE_SAMPLES.map((s) => (
                 <li key={s.label}>
-                  <button className="sample-row" onClick={() => void loadSampleTrip(s.data)} title={s.title}>
+                  <button
+                    className="sample-row"
+                    disabled={loadingSample !== null}
+                    aria-busy={loadingSample === s.label}
+                    onClick={() => void handleLoadSample(s)}
+                    title={s.title}
+                  >
                     <strong>{s.label}</strong>
                     <span className="hint">{s.blurb}</span>
                   </button>
@@ -456,7 +483,13 @@ export function TripList() {
          *  loses the ability to pull in another sample later. */}
         {trips.length > 0 &&
           SAMPLES.map((s) => (
-            <button key={s.label} onClick={() => void loadSampleTrip(s.data)} title={s.title}>
+            <button
+              key={s.label}
+              disabled={loadingSample !== null}
+              aria-busy={loadingSample === s.label}
+              onClick={() => void handleLoadSample(s)}
+              title={s.title}
+            >
               Load sample: {s.label}
             </button>
           ))}

@@ -62,29 +62,55 @@ import type { SolveApi, SolveRequest } from "./solver.worker";
  * path never touches that timer, since `fired` resolves on its own.
  */
 let worker: Worker | undefined;
+let remote: Comlink.Remote<SolveApi> | undefined;
+let workerInitAttempted = false;
 let workerInitError: unknown;
-try {
-  worker = new Worker(new URL("./solver.worker.ts", import.meta.url), {
-    type: "module",
-  });
-} catch (e) {
-  // This runs at MODULE SCOPE — letting a failed worker-chunk load (offline,
-  // blocked request, corrupted build asset, ...) throw here would take down
-  // app boot before React ever renders, with no fallback. Fail soft instead:
-  // `worker`/`remote` stay undefined, and every `solve`/`resolve` call below
-  // rejects immediately with a clear error (see the `!remote` guards) that
-  // the store's existing `failSolve` already knows how to surface.
-  workerInitError = e;
-  bridgeLog("worker: failed to construct", { error: String(e) });
-}
-const remote = worker ? Comlink.wrap<SolveApi>(worker) : undefined;
 
-/** Push the current logging flag to the worker (workers have no localStorage). */
+/**
+ * Lazily construct the solver Web Worker and Comlink proxy on first use so
+ * booting onto `TripList` never fetches or parses `solver.worker.js`.
+ * Fails soft if construction throws (offline, blocked request, corrupted
+ * asset) and caches the error so subsequent calls reject cleanly via the
+ * store's `failSolve` path.
+ */
+function getRemote(): Comlink.Remote<SolveApi> | undefined {
+  if (workerInitAttempted) return remote;
+  workerInitAttempted = true;
+  try {
+    worker = new Worker(new URL("./solver.worker.ts", import.meta.url), {
+      type: "module",
+    });
+  } catch (e) {
+    workerInitError = e;
+    bridgeLog("worker: failed to construct", { error: String(e) });
+    return undefined;
+  }
+  worker.addEventListener("error", (ev) => {
+    // Duck-type rather than `instanceof ErrorEvent`: that global doesn't
+    // exist in every environment this module can load in (e.g. Node test
+    // environments), and a real browser `ErrorEvent`'s `.message` is all we
+    // want from it anyway.
+    const rawMessage = (ev as { message?: unknown }).message;
+    const message = typeof rawMessage === "string" && rawMessage ? rawMessage : "unknown error";
+    bridgeLog("worker: onerror", { error: message });
+    failPendingCalls(new Error(`Solver worker crashed: ${message}`));
+  });
+  worker.addEventListener("messageerror", () => {
+    bridgeLog("worker: onmessageerror");
+    failPendingCalls(new Error("Solver worker sent a message that could not be understood."));
+  });
+  remote = Comlink.wrap<SolveApi>(worker);
+  void remote.setLogging(solverLogEnabled());
+  return remote;
+}
+
+/** Push the current logging flag to the worker (workers have no localStorage).
+ *  No-op if the worker has not been instantiated yet — `getRemote()` pushes
+ *  the current flag as soon as it spins up. */
 export function syncWorkerLogging(): void {
   if (!remote) return;
   void remote.setLogging(solverLogEnabled());
 }
-syncWorkerLogging();
 
 /**
  * Reject functions for every `solve`/`resolve` call currently in flight (see
@@ -128,23 +154,6 @@ function guardCall<T>(call: Promise<T>): Promise<T> {
         reject(e);
       },
     );
-  });
-}
-
-if (worker) {
-  worker.addEventListener("error", (ev) => {
-    // Duck-type rather than `instanceof ErrorEvent`: that global doesn't
-    // exist in every environment this module can load in (e.g. Node test
-    // environments), and a real browser `ErrorEvent`'s `.message` is all we
-    // want from it anyway.
-    const rawMessage = (ev as { message?: unknown }).message;
-    const message = typeof rawMessage === "string" && rawMessage ? rawMessage : "unknown error";
-    bridgeLog("worker: onerror", { error: message });
-    failPendingCalls(new Error(`Solver worker crashed: ${message}`));
-  });
-  worker.addEventListener("messageerror", () => {
-    bridgeLog("worker: onmessageerror");
-    failPendingCalls(new Error("Solver worker sent a message that could not be understood."));
   });
 }
 
@@ -319,7 +328,8 @@ export const solverClient = {
         budgetMs: req.budgetMs,
       });
     }
-    if (!remote) {
+    const r = getRemote();
+    if (!r) {
       bridgeLog("main→worker solve FAILED (no worker)", { error: String(workerInitError) });
       return Promise.reject(
         workerInitError instanceof Error
@@ -329,7 +339,7 @@ export const solverClient = {
     }
     const { progress, done, doneFired } = proxyCallbacks(onProgress, onDone);
     try {
-      const call = guardCall(remote.solve(trip, req, progress, done));
+      const call = guardCall(r.solve(trip, req, progress, done));
       void scheduleRelease(call, doneFired, progress, done);
       return call;
     } catch (e) {
@@ -358,7 +368,8 @@ export const solverClient = {
         budgetMs: req.budgetMs,
       });
     }
-    if (!remote) {
+    const r = getRemote();
+    if (!r) {
       bridgeLog("main→worker resolve FAILED (no worker)", { error: String(workerInitError) });
       return Promise.reject(
         workerInitError instanceof Error
@@ -368,7 +379,7 @@ export const solverClient = {
     }
     const { progress, done, doneFired } = proxyCallbacks(onProgress, onDone);
     try {
-      const call = guardCall(remote.resolve(trip, previous, edit, req, progress, done));
+      const call = guardCall(r.resolve(trip, previous, edit, req, progress, done));
       void scheduleRelease(call, doneFired, progress, done);
       return call;
     } catch (e) {
@@ -390,11 +401,12 @@ export const solverClient = {
         places: trip.places.length,
       });
     }
-    if (!remote) {
+    const r = getRemote();
+    if (!r) {
       return Promise.resolve([]);
     }
     try {
-      return guardCall(remote.evaluateBaseSuggestions(jobId, trip, baselineItinerary, req));
+      return guardCall(r.evaluateBaseSuggestions(jobId, trip, baselineItinerary, req));
     } catch (e) {
       bridgeLog("main→worker evaluateBaseSuggestions FAILED", { error: String(e) });
       return Promise.resolve([]);

@@ -19,9 +19,10 @@ export {
   OverpassError,
   type OverpassClientOptions,
 } from "./overpass";
-export {
-  expandOpeningHours,
-  deriveWeeklyProposal,
-  type OpeningHoursExpansion,
-  type WeeklyProposal,
+// Runtime opening-hours helpers (`expandOpeningHours`, `deriveWeeklyProposal`)
+// live under the `@app/geo/opening-hours` subpath so importing lightweight geo
+// utilities never pulls the ~630 kB `opening_hours` parser into the entry chunk.
+export type {
+  OpeningHoursExpansion,
+  WeeklyProposal,
 } from "./openingHours";
