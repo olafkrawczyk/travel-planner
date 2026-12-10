@@ -1,7 +1,13 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { MemoryGeoCache, PhotonClient, type GeoResult } from "@app/geo";
-import { newPlaceId } from "@app/domain";
-import { useStore } from "../store";
+import {
+  MemoryGeoCache,
+  PhotonClient,
+  quantizeSearchBias,
+  type GeoResult,
+  type PhotonSearchBias,
+} from "@app/geo";
+import { newPlaceId, type Trip } from "@app/domain";
+import { useStore, type MapViewport } from "../store";
 import { PHOTON_CONTACT } from "../photonContact";
 
 const photon = new PhotonClient({
@@ -17,6 +23,73 @@ const DEBOUNCE_MS = 300;
  *  ignored silently rather than shown as "Search failed". */
 export function isAbortError(e: unknown): boolean {
   return typeof e === "object" && e !== null && (e as { name?: unknown }).name === "AbortError";
+}
+
+const DEFAULT_FALLBACK_ZOOM = 12;
+
+/**
+ * Resolve location-bias coordinates for geocoding search:
+ * 1. Live map viewport center + zoom when available.
+ * 2. Active day's base hotel (start, then end), else Day 1's base hotel.
+ * 3. Mean coordinates of the trip's places.
+ * 4. Undefined when there is no map viewport and no trip coordinates.
+ */
+export function resolveSearchBias(
+  mapViewport: MapViewport | null,
+  trip: Trip | null,
+  activeDayId: string | null = null,
+): PhotonSearchBias | undefined {
+  if (mapViewport && Number.isFinite(mapViewport.lat) && Number.isFinite(mapViewport.lng)) {
+    return {
+      lat: mapViewport.lat,
+      lng: mapViewport.lng,
+      ...(Number.isFinite(mapViewport.zoom) ? { zoom: mapViewport.zoom } : {}),
+    };
+  }
+  if (!trip) return undefined;
+
+  const byId = new Map(trip.places.map((p) => [p.id, p]));
+  const finitePlace = (id: string | undefined) => {
+    if (!id) return undefined;
+    const p = byId.get(id);
+    return p && Number.isFinite(p.lat) && Number.isFinite(p.lng) ? p : undefined;
+  };
+
+  if (activeDayId) {
+    const activeDay = trip.days.find((d) => d.id === activeDayId);
+    const activeBase = finitePlace(activeDay?.baseStartId) ?? finitePlace(activeDay?.baseEndId);
+    if (activeBase) {
+      return { lat: activeBase.lat, lng: activeBase.lng, zoom: DEFAULT_FALLBACK_ZOOM };
+    }
+  }
+
+  const firstDay = trip.days[0];
+  const firstBase = finitePlace(firstDay?.baseStartId) ?? finitePlace(firstDay?.baseEndId);
+  if (firstBase) {
+    return { lat: firstBase.lat, lng: firstBase.lng, zoom: DEFAULT_FALLBACK_ZOOM };
+  }
+
+  let sumLat = 0;
+  let sumLng = 0;
+  let count = 0;
+  for (const p of trip.places) {
+    if (Number.isFinite(p.lat) && Number.isFinite(p.lng)) {
+      sumLat += p.lat;
+      sumLng += p.lng;
+      count++;
+    }
+  }
+  if (count > 0) {
+    return { lat: sumLat / count, lng: sumLng / count, zoom: DEFAULT_FALLBACK_ZOOM };
+  }
+  return undefined;
+}
+
+/** Stable quantized key so active searches only re-run when bias materially changes. */
+export function searchBiasKey(bias?: PhotonSearchBias): string {
+  const q = quantizeSearchBias(bias);
+  if (!q) return "";
+  return `${q.lat.toFixed(2)},${q.lng.toFixed(2)}${q.zoom !== undefined ? `,z${q.zoom}` : ""}${q.locationBiasScale !== undefined ? `,s${q.locationBiasScale}` : ""}`;
 }
 
 function SearchIcon() {
@@ -56,6 +129,17 @@ export const SearchBox = memo(function SearchBox({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const addPlace = useStore((s) => s.addPlace);
+  const mapViewport = useStore((s) => s.mapViewport);
+  const currentTripId = useStore((s) => s.currentTrip?.id ?? null);
+  const focusDayId = useStore((s) => s.focusDayId);
+  const bias = resolveSearchBias(
+    mapViewport,
+    mapViewport || !currentTripId ? null : useStore.getState().currentTrip,
+    focusDayId,
+  );
+  const biasRef = useRef(bias);
+  biasRef.current = bias;
+  const activeBiasKey = debounced.length >= 3 ? searchBiasKey(bias) : "";
   const seq = useRef(0);
 
   // Debounce the raw query: only the final value after the pause proceeds.
@@ -78,7 +162,7 @@ export const SearchBox = memo(function SearchBox({
     setError(null);
     const mySeq = ++seq.current;
     photon
-      .search(debounced)
+      .search(debounced, 10, biasRef.current)
       .then((r) => {
         if (seq.current === mySeq) setResults(r);
       })
@@ -92,7 +176,7 @@ export const SearchBox = memo(function SearchBox({
       .finally(() => {
         if (seq.current === mySeq) setBusy(false);
       });
-  }, [debounced]);
+  }, [debounced, activeBiasKey]);
 
   // Drop any in-flight response on unmount.
   useEffect(

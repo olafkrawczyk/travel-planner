@@ -122,6 +122,13 @@ export interface ToastEntry {
   kind: "info" | "error";
 }
 
+/** Live map viewport center and zoom (UI-only, published on map load / moveend). */
+export interface MapViewport {
+  lat: number;
+  lng: number;
+  zoom: number;
+}
+
 export interface StoreState {
   repo: LocalRepository;
   trips: Trip[];
@@ -181,8 +188,11 @@ export interface StoreState {
   mapBottomInsetPx: number | null;
   /** Phone landscape: px of the map's left covered by the side panel. */
   mapLeftInsetPx: number | null;
+  /** Live map viewport center/zoom for location-biased geocoding search (UI-only). */
+  mapViewport: MapViewport | null;
   setMapBottomInset(px: number | null): void;
   setMapLeftInset(px: number | null): void;
+  setMapViewport(vp: MapViewport | null): void;
 
   init(): Promise<void>;
   createTrip(name: string, city: string, startDate: string, endDate: string): Promise<void>;
@@ -955,6 +965,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
     currentShareId: null,
     mapBottomInsetPx: null,
     mapLeftInsetPx: null,
+    mapViewport: null,
 
     async init() {
       try {
@@ -1015,6 +1026,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         future: [],
         dirty: false,
         pendingChanges: 0,
+        mapViewport: null,
         // Only write `toast` when there's something new to say: every write
         // of a non-null toast queues a visible entry (bug #3), so re-writing
         // the previous message here would re-show it.
@@ -1038,6 +1050,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         future: [],
         dirty: false,
         pendingChanges: 0,
+        mapViewport: null,
       }));
       requestSolve({ type: "full" });
     },
@@ -1062,6 +1075,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         set({ toast: "Could not open that trip — it may have been deleted." });
         return;
       }
+      const switchingTrip = get().currentTrip?.id !== trip.id;
       set({
         currentTrip: trip,
         currentTripRev: row?.rev ?? null,
@@ -1071,6 +1085,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         importError: null,
         dirty: false,
         pendingChanges: 0,
+        ...(switchingTrip ? { mapViewport: null } : {}),
       });
       requestSolve({ type: "full" });
       // Live share: sync this trip if it is shared (stops any previous engine).
@@ -1094,6 +1109,7 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
         pendingChanges: 0,
         solving: false,
         suggestedBases: [],
+        mapViewport: null,
       });
     },
 
@@ -1394,6 +1410,21 @@ export const useStore = create<StoreState>((rawSet, get, api) => {
 
     setMapLeftInset(px) {
       set({ mapLeftInsetPx: px });
+    },
+
+    setMapViewport(vp) {
+      const cur = get().mapViewport;
+      if (vp === null && cur === null) return;
+      if (
+        vp !== null &&
+        cur !== null &&
+        Math.abs(vp.lat - cur.lat) < 0.005 &&
+        Math.abs(vp.lng - cur.lng) < 0.005 &&
+        Math.abs(vp.zoom - cur.zoom) < 0.25
+      ) {
+        return;
+      }
+      set({ mapViewport: vp });
     },
 
     focusDay(dayId) {

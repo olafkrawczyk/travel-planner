@@ -1682,3 +1682,52 @@ describe("toggleVisited", () => {
     expect(useStore.getState().dirty).toBe(false);
   });
 });
+
+describe("mapViewport store state", () => {
+  it("skips redundant updates within epsilon thresholds and resets on trip close/switch", async () => {
+    useStore.getState().closeTrip();
+    expect(useStore.getState().mapViewport).toBeNull();
+
+    let notifications = 0;
+    const unsub = useStore.subscribe(() => {
+      notifications++;
+    });
+    try {
+      // null -> null is a no-op
+      useStore.getState().setMapViewport(null);
+      expect(notifications).toBe(0);
+
+      // First viewport publishes
+      useStore.getState().setMapViewport({ lat: 51.5074, lng: -0.1278, zoom: 12 });
+      expect(notifications).toBe(1);
+      expect(useStore.getState().mapViewport).toEqual({ lat: 51.5074, lng: -0.1278, zoom: 12 });
+
+      // Sub-threshold movement/zoom is ignored
+      useStore.getState().setMapViewport({ lat: 51.509, lng: -0.129, zoom: 12.1 });
+      expect(notifications).toBe(1);
+
+      // Crossing lat/lng or zoom threshold publishes
+      useStore.getState().setMapViewport({ lat: 51.52, lng: -0.1278, zoom: 12 });
+      expect(notifications).toBe(2);
+      useStore.getState().setMapViewport({ lat: 51.52, lng: -0.1278, zoom: 12.5 });
+      expect(notifications).toBe(3);
+
+      // Closing the trip clears mapViewport so it cannot leak to the next trip
+      useStore.getState().closeTrip();
+      expect(useStore.getState().mapViewport).toBeNull();
+
+      // Switching trips via openTrip clears mapViewport
+      const tripA = emptyTrip("Trip A", dateRange("2026-05-01", "2026-05-02"));
+      const tripB = emptyTrip("Trip B", dateRange("2026-06-01", "2026-06-02"));
+      const repo = new LocalRepository();
+      await repo.put(tripA);
+      await repo.put(tripB);
+      useStore.setState({ repo, trips: [tripA, tripB], currentTrip: tripA, mapViewport: { lat: 51.5, lng: -0.12, zoom: 12 } });
+      await useStore.getState().openTrip(tripB.id);
+      expect(useStore.getState().currentTrip?.id).toBe(tripB.id);
+      expect(useStore.getState().mapViewport).toBeNull();
+    } finally {
+      unsub();
+    }
+  });
+});

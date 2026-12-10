@@ -514,6 +514,13 @@ function MapViewInner() {
     tooltip.hidden = true;
     containerRef.current.appendChild(tooltip);
     tooltipRef.current = tooltip;
+    // Publish the live viewport on load (after initial fit) and on moveend only
+    // (never "move", so panning stays 60fps with zero store churn).
+    const publishViewport = () => {
+      const c = map.getCenter();
+      useStore.getState().setMapViewport({ lat: c.lat, lng: c.lng, zoom: map.getZoom() });
+    };
+    map.on("moveend", publishViewport);
     // Route polylines: one GeoJSON source + two subdued base layers + two
     // sibling focused layers painted above them (each casing underneath its
     // coloured line). Focus switches only update the focused layers' filter.
@@ -585,6 +592,7 @@ function MapViewInner() {
           map.jumpTo({ center: baseCenter(currentTrip), zoom: 12 });
         }
       }
+      publishViewport();
       mapLoadedRef.current = true;
       setMapLoaded(true);
     });
@@ -594,6 +602,7 @@ function MapViewInner() {
       mapRef.current = null;
       mapLoadedRef.current = false;
       initialFitDoneRef.current = false;
+      useStore.getState().setMapViewport(null);
       tooltip.remove();
       tooltipRef.current = null;
     };
