@@ -1,7 +1,8 @@
 /** Earth radius in kilometres. */
 const EARTH_RADIUS_KM = 6371;
-
-const toRad = (deg: number): number => (deg * Math.PI) / 180;
+const DEG_TO_RAD = Math.PI / 180;
+const HALF_DEG_TO_RAD = Math.PI / 360;
+const TWO_R = 2 * EARTH_RADIUS_KM;
 
 /**
  * Great-circle distance between two coordinates in kilometres (haversine).
@@ -12,10 +13,11 @@ export function haversineKm(
   lat2: number,
   lng2: number,
 ): number {
-  const dLat = toRad(lat2 - lat1);
-  const dLng = toRad(lng2 - lng1);
+  if (lat1 === lat2 && lng1 === lng2) return 0;
+  const sinLat = Math.sin((lat2 - lat1) * HALF_DEG_TO_RAD);
+  const sinLng = Math.sin((lng2 - lng1) * HALF_DEG_TO_RAD);
   const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
-  return 2 * EARTH_RADIUS_KM * Math.asin(Math.min(1, Math.sqrt(a)));
+    sinLat * sinLat +
+    Math.cos(lat1 * DEG_TO_RAD) * Math.cos(lat2 * DEG_TO_RAD) * sinLng * sinLng;
+  return TWO_R * Math.asin(Math.min(1, Math.sqrt(a)));
 }

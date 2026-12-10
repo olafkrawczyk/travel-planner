@@ -45,11 +45,21 @@ export function staysFor(trip: Trip): Stay[] {
  */
 export function validateStays(stays: Stay[], trip: Trip): string | null {
   if (stays.length === 0) return "A trip needs at least one stay.";
+  let placeIds: Set<string> | null = null;
+  if (stays.length > 1) {
+    placeIds = new Set<string>();
+    for (let i = 0; i < trip.places.length; i++) {
+      placeIds.add(trip.places[i]!.id);
+    }
+  }
   let cursor = 0;
   for (const s of stays) {
     if (s.checkInDayIdx !== cursor) return "Stays must cover every day exactly once.";
     if (s.nights < 1) return "A stay needs at least one night.";
-    if (!trip.places.some((p) => p.id === s.hotelId)) return "Stay hotel not found.";
+    const exists = placeIds
+      ? placeIds.has(s.hotelId)
+      : trip.places.some((p) => p.id === s.hotelId);
+    if (!exists) return "Stay hotel not found.";
     cursor += s.nights;
   }
   if (cursor !== trip.days.length) return "Stays must cover every day exactly once.";

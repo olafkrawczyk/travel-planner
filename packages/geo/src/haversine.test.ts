@@ -20,6 +20,11 @@ describe("haversineKm", () => {
   it("is symmetric", () => {
     const a = haversineKm(35.0, 139.0, 36.5, 140.5);
     const b = haversineKm(36.5, 140.5, 35.0, 139.0);
-    expect(a).toBeCloseTo(b, 10);
+    expect(a).toBe(b);
+  });
+
+  it("handles antipodal points without NaN and propagates NaN coordinates", () => {
+    expect(haversineKm(0, 0, 0, 180)).toBeCloseTo(Math.PI * 6371, 4);
+    expect(Number.isNaN(haversineKm(Number.NaN, 0, Number.NaN, 0))).toBe(true);
   });
 });

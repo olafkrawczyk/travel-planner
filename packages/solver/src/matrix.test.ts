@@ -598,3 +598,64 @@ describe("car-free API resolution regressions", () => {
     expect(car.matrix.get("a", "b").minutes).toBeGreaterThan(0);
   });
 });
+
+describe("TravelMatrix flat arrays, updateNode sync, and lazy regionAdjacency", () => {
+  it("keeps minutesFlat and carMinutesFlat synchronized with entries on updateNode()", () => {
+    const base = place({ id: "base", lat: 0, lng: 0, category: "hotel", dwellMin: 0 });
+    const a = place({ id: "a", lat: 0, lng: 10 * DEG_PER_KM });
+    const b = place({ id: "b", lat: 0, lng: 20 * DEG_PER_KM });
+    const t = trip({
+      places: [base, a, b],
+      days: [
+        day({ id: "d1", date: "2026-04-01", baseStartId: "base", baseEndId: "base" }),
+        day({ id: "d2", date: "2026-04-02", baseStartId: "base", baseEndId: "base" }),
+      ],
+      carRentals: [{ id: "r1", startDate: "2026-04-02", endDate: "2026-04-02" }],
+    });
+    const problem = buildProblem(t);
+    const m = problem.matrix;
+    const iBase = m.indexOf.get("base")!;
+    const iA = m.indexOf.get("a")!;
+
+    // Populate lazy carMinutesFlat before mutating coordinates.
+    const beforeNonCar = m.minutesTableForDay(0)[iBase * m.stride + iA]!;
+    const beforeCar = m.minutesTableForDay(1)[iBase * m.stride + iA]!;
+    expect(beforeNonCar).toBe(m.minutesByIdx(iBase, iA));
+    expect(beforeCar).toBe(m.getForDay("base", "a", 1).minutes);
+    expect(beforeCar).toBeLessThan(beforeNonCar);
+
+    // Move "a" right next to "base" and call updateNode.
+    problem.placesById.get("a")!.lng = 0.2 * DEG_PER_KM;
+    m.updateNode("a");
+
+    const afterNonCar = m.minutesByIdx(iBase, iA);
+    const afterCar = m.minutesTableForDay(1)[iBase * m.stride + iA]!;
+    expect(afterNonCar).toBe(m.get("base", "a").minutes);
+    expect(afterNonCar).toBe(m.minutesByIdx(iA, iBase));
+    expect(afterCar).toBe(m.getForDay("base", "a", 1).minutes);
+    expect(afterNonCar).toBeLessThan(beforeNonCar);
+    expect(afterCar).toBeLessThan(beforeCar);
+  });
+
+  it("matches modeCandidates for heuristicEntry including NaN coordinates", () => {
+    const settings = TripSettingsSchema.parse({});
+    const a = place({ id: "a", lat: 0, lng: 0 });
+    const bad = { ...place({ id: "bad", lat: 0, lng: 0 }), lat: Number.NaN };
+    const eNoCar = heuristicEntry(a, bad, settings, false);
+    const eCar = heuristicEntry(a, bad, settings, true);
+    expect(Number.isNaN(eNoCar.minutes)).toBe(true);
+    expect(eNoCar.mode).toBe("transit");
+    expect(Number.isNaN(eCar.minutes)).toBe(true);
+    expect(eCar.mode).toBe("car");
+  });
+
+  it("computes regionAdjacency lazily and caches the Map", () => {
+    const a = place({ id: "a", lat: 0, lng: 0, region: "R1" });
+    const b = place({ id: "b", lat: 0, lng: 1 * DEG_PER_KM, region: "R2" });
+    const problem = buildProblem(trip({ places: [a, b], days: [day({ id: "d1" })] }));
+    const adj1 = problem.regionAdjacency;
+    const adj2 = problem.regionAdjacency;
+    expect(adj1).toBe(adj2);
+    expect(adj1.get("R1")?.has("R2")).toBe(true);
+  });
+});

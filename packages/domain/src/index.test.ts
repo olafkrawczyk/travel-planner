@@ -15,7 +15,7 @@ import {
   TripSchema,
 } from "./index";
 import type { Place, WeeklyPattern } from "./index";
-import { formatHHMM, parseHHMM } from "./time";
+import { formatHHMM, parseHHMM, tryParseHHMM } from "./time";
 
 const dayId = newDayId();
 
@@ -279,10 +279,16 @@ describe("time helpers", () => {
     }
   });
 
-  it("throws on invalid input", () => {
-    expect(() => parseHHMM("24:00")).toThrow();
-    expect(() => parseHHMM("9:60")).toThrow();
-    expect(() => parseHHMM("bad")).toThrow();
+  it("throws exact error message on invalid input and covers edge formats", () => {
+    expect(parseHHMM("9:05")).toBe(545);
+    expect(parseHHMM("0:00")).toBe(0);
+    for (const bad of ["", "24:00", "9:60", "bad", "9:5", "009:00", "0900", "0a:00", "09:0a", "09:00 "]) {
+      expect(() => parseHHMM(bad)).toThrow(`Invalid time string: ${JSON.stringify(bad)}`);
+      expect(tryParseHHMM(bad, 123)).toBe(123);
+    }
+    expect(tryParseHHMM("09:30", 123)).toBe(570);
+    expect(formatHHMM(-1)).toBe("23:59");
+    expect(formatHHMM(1440)).toBe("00:00");
   });
 });
 
@@ -334,6 +340,23 @@ describe("weekdayOf", () => {
     expect(weekdayOf("2026-04-10")).toBe("fri");
     expect(weekdayOf("2026-04-11")).toBe("sat");
     expect(weekdayOf("2026-04-12")).toBe("sun");
+  });
+
+  it("matches local Date.getDay() across leap years, pre-1970, cache eviction (>512), and malformed fallback", () => {
+    const names = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const;
+    for (const d of ["1969-12-31", "1970-01-01", "2000-02-29", "2024-02-29", "2024-03-01", "2099-12-31"]) {
+      const [y, m, day] = d.split("-").map(Number);
+      expect(weekdayOf(d)).toBe(names[new Date(y!, m! - 1, day!).getDay()]);
+    }
+    // Exercise cache eviction beyond 512 unique dates and repeated lookups.
+    for (let i = 0; i < 600; i++) {
+      const dt = new Date(Date.UTC(2025, 0, 1 + i));
+      const iso = dt.toISOString().slice(0, 10);
+      expect(weekdayOf(iso)).toBe(names[dt.getUTCDay()]);
+    }
+    expect(weekdayOf("2026-04-06")).toBe("mon");
+    // Malformed fallback (single-digit month/day).
+    expect(weekdayOf("2026-4-6")).toBe("mon");
   });
 });
 
